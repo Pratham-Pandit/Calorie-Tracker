@@ -1,121 +1,536 @@
+import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import 'models/meal_entry.dart';
+import 'screens/barcode_scanner_screen.dart';
+import 'services/gemini_vision_service.dart';
+import 'services/nutrition_api_service.dart';
+import 'services/storage_service.dart';
+import 'widgets/scan_result_sheet.dart';
 
-void main() {
-  runApp(const MyApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await dotenv.load(fileName: '.env');
+  runApp(const CalorieTrackerApp());
 }
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+class CalorieTrackerApp extends StatelessWidget {
+  const CalorieTrackerApp({super.key});
 
-  // This widget is the root of your application.
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Flutter Demo',
+      title: 'Calorie & Macro Tracker',
+      debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.teal),
+        useMaterial3: true,
       ),
-      home: const MyHomePage(title: 'Flutter Demo Home Page'),
+      home: const DashboardScreen(),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
+enum TimeFilter { day, week, month, year }
 
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+class DashboardScreen extends StatefulWidget {
+  const DashboardScreen({super.key});
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _DashboardScreenState extends State<DashboardScreen> {
+  final StorageService _storageService = StorageService();
+  final NutritionApiService _nutritionService = NutritionApiService();
+  final GeminiVisionService _geminiService = GeminiVisionService();
+  final ImagePicker _imagePicker = ImagePicker();
 
-  void _incrementCounter() {
+  List<MealEntry> _allMeals = [];
+  TimeFilter _selectedFilter = TimeFilter.day;
+  double _dailyCalorieGoal = 1800.0;
+  bool _isLoading = false;
+  String _loadingMessage = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadMeals();
+  }
+
+  Future<void> _loadMeals() async {
+    final meals = await _storageService.getAllMeals();
+    if (!mounted) return;
     setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
+      _allMeals = meals;
     });
+  }
+
+  List<MealEntry> get _filteredMeals {
+    final now = DateTime.now();
+    switch (_selectedFilter) {
+      case TimeFilter.day:
+        return _storageService.filterByDay(_allMeals, now);
+      case TimeFilter.week:
+        return _storageService.filterByCurrentWeek(_allMeals);
+      case TimeFilter.month:
+        return _storageService.filterByMonth(_allMeals, now.year, now.month);
+      case TimeFilter.year:
+        return _storageService.filterByYear(_allMeals, now.year);
+    }
+  }
+
+  String get _periodTitle {
+    switch (_selectedFilter) {
+      case TimeFilter.day:
+        return 'Today\'s Summary';
+      case TimeFilter.week:
+        return 'This Week\'s Summary';
+      case TimeFilter.month:
+        return 'This Month\'s Summary';
+      case TimeFilter.year:
+        return 'This Year\'s Summary';
+    }
+  }
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  String _detectMimeType(XFile file) {
+    if (file.mimeType != null && file.mimeType!.isNotEmpty) {
+      return file.mimeType!;
+    }
+    final lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.png')) return 'image/png';
+    if (lowerName.endsWith('.webp')) return 'image/webp';
+    return 'image/jpeg';
+  }
+
+  Future<void> _startFoodPhotoFlow() async {
+    final ImageSource? source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (context) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.camera_alt),
+                title: const Text('Take Food Photo (Camera)'),
+                subtitle: const Text('Best on Android phone'),
+                onTap: () => Navigator.of(context).pop(ImageSource.camera),
+              ),
+              ListTile(
+                leading: const Icon(Icons.photo_library),
+                title: const Text('Upload Food Image (Gallery / PC)'),
+                subtitle: const Text('Works on both phone and laptop'),
+                onTap: () => Navigator.of(context).pop(ImageSource.gallery),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+
+    if (source == null) return;
+
+    try {
+      final XFile? pickedFile = await _imagePicker.pickImage(
+        source: source,
+        maxWidth: 800,
+        imageQuality: 75,
+      );
+
+      if (pickedFile == null) return;
+
+      setState(() {
+        _isLoading = true;
+        _loadingMessage = 'Analyzing food & verifying with USDA database...';
+      });
+
+      final bytes = await pickedFile.readAsBytes();
+      final mimeType = _detectMimeType(pickedFile);
+
+      final detectedItems = await _geminiService.analyzeFoodImage(
+        imageBytes: bytes,
+        mimeType: mimeType,
+      );
+
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+
+      if (detectedItems.isEmpty) {
+        _showMessage('No food items detected in that image. Try a clearer photo.');
+        return;
+      }
+
+      await _confirmAndSaveItems(detectedItems);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _showMessage('Photo scan error: $e');
+    }
+  }
+
+  Future<void> _startBarcodeFlow() async {
+    final String? barcode = await Navigator.of(context).push<String>(
+      MaterialPageRoute(
+        builder: (_) => const BarcodeScannerScreen(),
+      ),
+    );
+
+    if (barcode == null || barcode.trim().isEmpty) return;
+
+    try {
+      setState(() {
+        _isLoading = true;
+        _loadingMessage = 'Looking up barcode $barcode in Open Food Facts...';
+      });
+
+      final productEntry = await _nutritionService.lookupBarcode(barcode);
+
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+
+      if (productEntry == null) {
+        _showMessage('Barcode $barcode was not found in Open Food Facts.');
+        return;
+      }
+
+      await _confirmAndSaveItems([productEntry]);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _showMessage('Barcode lookup error: $e');
+    }
+  }
+
+  Future<void> _confirmAndSaveItems(List<MealEntry> items) async {
+    final bool? shouldLog = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => ScanResultSheet(detectedItems: items),
+    );
+
+    if (shouldLog == true) {
+      for (final item in items) {
+        await _storageService.addMeal(item);
+      }
+      await _loadMeals();
+      _showMessage('Added ${items.length} item(s) to today\'s log.');
+    }
+  }
+
+  Future<void> _deleteEntry(MealEntry entry) async {
+    await _storageService.deleteMeal(entry.id);
+    await _loadMeals();
+    _showMessage('Removed ${entry.name}');
+  }
+
+  Future<void> _editDailyGoal() async {
+    final controller = TextEditingController(
+      text: _dailyCalorieGoal.toStringAsFixed(0),
+    );
+
+    final double? updatedGoal = await showDialog<double>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Daily Calorie Target'),
+          content: TextField(
+            controller: controller,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(
+              labelText: 'Target (kcal)',
+              border: OutlineInputBorder(),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final val = double.tryParse(controller.text.trim());
+                if (val != null && val > 0) {
+                  Navigator.of(context).pop(val);
+                }
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        );
+      },
+    );
+
+    controller.dispose();
+    if (updatedGoal != null && mounted) {
+      setState(() => _dailyCalorieGoal = updatedGoal);
+    }
+  }
+
+  String _formatTimestamp(DateTime dt) {
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    final hour = dt.hour.toString().padLeft(2, '0');
+    final minute = dt.minute.toString().padLeft(2, '0');
+    return '${dt.day} ${months[dt.month - 1]} ${dt.year} • $hour:$minute';
   }
 
   @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
-    return Scaffold(
-      appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
-      ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
-          children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+    final meals = _filteredMeals;
+    final summary = MacroSummary.fromEntries(meals);
+    final progress = (summary.calories / _dailyCalorieGoal).clamp(0.0, 1.0);
+
+    return Stack(
+      children: [
+        Scaffold(
+          appBar: AppBar(
+            title: const Text('Calorie & Macro Tracker'),
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.tune),
+                tooltip: 'Set Daily Calorie Target',
+                onPressed: _editDailyGoal,
+              ),
+            ],
+          ),
+          body: RefreshIndicator(
+            onRefresh: _loadMeals,
+            child: ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                SegmentedButton<TimeFilter>(
+                  segments: const [
+                    ButtonSegment(value: TimeFilter.day, label: Text('Day')),
+                    ButtonSegment(value: TimeFilter.week, label: Text('Week')),
+                    ButtonSegment(value: TimeFilter.month, label: Text('Month')),
+                    ButtonSegment(value: TimeFilter.year, label: Text('Year')),
+                  ],
+                  selected: {_selectedFilter},
+                  onSelectionChanged: (selection) {
+                    setState(() => _selectedFilter = selection.first);
+                  },
+                ),
+                const SizedBox(height: 16),
+                Card(
+                  elevation: 1,
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              _periodTitle,
+                              style: const TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            Text(
+                              '${summary.mealCount} items',
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.secondary,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          _selectedFilter == TimeFilter.day
+                              ? '${summary.calories.toStringAsFixed(0)} / ${_dailyCalorieGoal.toStringAsFixed(0)} kcal'
+                              : '${summary.calories.toStringAsFixed(0)} kcal total',
+                          style: const TextStyle(
+                            fontSize: 24,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        if (_selectedFilter == TimeFilter.day) ...[
+                          const SizedBox(height: 8),
+                          LinearProgressIndicator(
+                            value: progress,
+                            minHeight: 8,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                        ],
+                        const SizedBox(height: 16),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _MacroBadge(
+                              label: 'Protein',
+                              grams: summary.protein,
+                              color: Colors.blue,
+                            ),
+                            _MacroBadge(
+                              label: 'Carbs',
+                              grams: summary.carbs,
+                              color: Colors.orange,
+                            ),
+                            _MacroBadge(
+                              label: 'Fat',
+                              grams: summary.fat,
+                              color: Colors.purple,
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: _startFoodPhotoFlow,
+                        icon: const Icon(Icons.camera_alt),
+                        label: const Text('Scan Food Photo'),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: FilledButton.tonalIcon(
+                        onPressed: _startBarcodeFlow,
+                        icon: const Icon(Icons.qr_code_scanner),
+                        label: const Text('Scan Barcode'),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 20),
+                const Text(
+                  'Logged Entries',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 8),
+                if (meals.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 32),
+                    child: Center(
+                      child: Text(
+                        'No meals logged for this period yet.\nTap a scan button above to analyze a food or product.',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  )
+                else
+                  ...meals.map(
+                    (meal) => Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: ListTile(
+                        title: Text(
+                          '${meal.name} (${meal.weightGrams.toStringAsFixed(0)}g)',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const SizedBox(height: 4),
+                            Text(
+                              '${meal.calories.toStringAsFixed(0)} kcal • '
+                              'P: ${meal.protein.toStringAsFixed(1)}g • '
+                              'C: ${meal.carbs.toStringAsFixed(1)}g • '
+                              'F: ${meal.fat.toStringAsFixed(1)}g',
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${meal.dataSource} • ${_formatTimestamp(meal.timestamp)}',
+                              style: const TextStyle(fontSize: 11),
+                            ),
+                          ],
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          tooltip: 'Delete entry',
+                          onPressed: () => _deleteEntry(meal),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
             ),
-          ],
+          ),
         ),
+        if (_isLoading)
+          Container(
+            color: Colors.black.withValues(alpha: 0.45),
+            child: Center(
+              child: Card(
+                margin: const EdgeInsets.symmetric(horizontal: 32),
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const CircularProgressIndicator(),
+                      const SizedBox(height: 16),
+                      Text(
+                        _loadingMessage,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontWeight: FontWeight.w500),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _MacroBadge extends StatelessWidget {
+  final String label;
+  final double grams;
+  final Color color;
+
+  const _MacroBadge({
+    required this.label,
+    required this.grams,
+    required this.color,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+      child: Column(
+        children: [
+          Text(
+            '${grams.toStringAsFixed(1)}g',
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              fontSize: 16,
+              color: color,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(label, style: const TextStyle(fontSize: 12)),
+        ],
       ),
     );
   }

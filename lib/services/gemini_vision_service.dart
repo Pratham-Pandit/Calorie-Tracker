@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
@@ -8,8 +9,41 @@ import 'nutrition_api_service.dart';
 class GeminiVisionService {
   final NutritionApiService _nutritionService = NutritionApiService();
 
-  /// Analyzes an image of food/fruits/dishes using Gemini 2.5 Flash,
-  /// then grounds each detected item against USDA FoodData Central.
+  /// Queries the Gemini API for alternative Flash models enabled on [apiKey]
+  /// in case the primary model returns 503 (high demand).
+  Future<List<String>> _fetchFallbackFlashModels(String apiKey) async {
+    try {
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey',
+      );
+      final response = await http.get(uri).timeout(const Duration(seconds: 10));
+      if (response.statusCode != 200) return [];
+
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final models = (data['models'] as List<dynamic>?) ?? [];
+      final List<String> alternatives = [];
+
+      for (final raw in models) {
+        final m = raw as Map<String, dynamic>;
+        final fullName = (m['name'] ?? '').toString(); // e.g. models/gemini-...
+        final methods = (m['supportedGenerationMethods'] as List<dynamic>?) ?? [];
+        if (!methods.contains('generateContent')) continue;
+
+        final shortName = fullName.replaceFirst('models/', '');
+        if (shortName.contains('flash') &&
+            shortName != 'gemini-3.8-flash' &&
+            !shortName.contains('2.5')) {
+          alternatives.add(shortName);
+        }
+      }
+      return alternatives;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  /// Analyzes an image of food/fruits/dishes using Gemini Flash with automatic
+  /// retry and live fallback model discovery, then grounds items against USDA.
   Future<List<MealEntry>> analyzeFoodImage({
     required Uint8List imageBytes,
     required String mimeType,
@@ -18,10 +52,6 @@ class GeminiVisionService {
     if (apiKey.isEmpty) {
       throw Exception('GEMINI_API_KEY is missing in .env');
     }
-
-    final uri = Uri.parse(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey',
-    );
 
     const prompt = '''
 You are a precision nutrition vision assistant. Analyze this image and identify every edible food, fruit, beverage, or dish component visible.
@@ -38,7 +68,7 @@ Return ONLY a valid JSON array where each object has these exact keys:
 - "fallback_fat_per_100g": Estimated fat in grams per 100g as a number
 ''';
 
-    final requestBody = {
+    final requestBody = jsonEncode({
       'contents': [
         {
           'parts': [
@@ -56,21 +86,72 @@ Return ONLY a valid JSON array where each object has these exact keys:
         'responseMimeType': 'application/json',
         'temperature': 0.2,
       },
-    };
+    });
 
-    final response = await http.post(
-      uri,
-      headers: {'Content-Type': 'application/json'},
-      body: jsonEncode(requestBody),
-    );
+    final List<String> modelQueue = ['gemini-3.8-flash', 'gemini-3.8-flash'];
+    http.Response? successfulResponse;
+    String lastErrorDetail = 'No response';
+    bool fetchedFallbacks = false;
 
-    if (response.statusCode != 200) {
+    int index = 0;
+    while (index < modelQueue.length) {
+      final model = modelQueue[index];
+      index++;
+
+      final uri = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey',
+      );
+
+      try {
+        final response = await http
+            .post(
+              uri,
+              headers: {'Content-Type': 'application/json'},
+              body: requestBody,
+            )
+            .timeout(const Duration(seconds: 25));
+
+        if (response.statusCode == 200) {
+          successfulResponse = response;
+          break;
+        }
+
+        lastErrorDetail = '$model returned HTTP${response.statusCode}';
+
+        if (response.statusCode == 503 || response.statusCode == 429) {
+          if (!fetchedFallbacks && index >= modelQueue.length) {
+            fetchedFallbacks = true;
+            final alternatives = await _fetchFallbackFlashModels(apiKey);
+            modelQueue.addAll(alternatives.take(2));
+          }
+          if (index < modelQueue.length) {
+            await Future.delayed(const Duration(seconds: 2));
+          }
+        } else if (response.statusCode == 404 && index < modelQueue.length) {
+          continue;
+        } else {
+          throw Exception(
+            'Gemini API error (${response.statusCode}):${response.body}',
+          );
+        }
+      } on TimeoutException {
+        lastErrorDetail = '$model timed out after 25s';
+        if (!fetchedFallbacks && index >= modelQueue.length) {
+          fetchedFallbacks = true;
+          final alternatives = await _fetchFallbackFlashModels(apiKey);
+          modelQueue.addAll(alternatives.take(2));
+        }
+      }
+    }
+
+    if (successfulResponse == null) {
       throw Exception(
-        'Gemini API error (${response.statusCode}):${response.body}',
+        'Gemini AI servers are currently busy ($lastErrorDetail). Please wait 15–20 seconds and tap Scan Food Photo again.',
       );
     }
 
-    final responseData = jsonDecode(response.body) as Map<String, dynamic>;
+    final responseData =
+        jsonDecode(successfulResponse.body) as Map<String, dynamic>;
     final candidates = (responseData['candidates'] as List<dynamic>?) ?? [];
     if (candidates.isEmpty) {
       throw Exception('Gemini returned no response candidates.');
@@ -98,7 +179,6 @@ Return ONLY a valid JSON array where each object has these exact keys:
       final usdaQuery = (item['usda_query'] ?? displayName).toString();
       final grams = (item['estimated_grams'] as num?)?.toDouble() ?? 100.0;
 
-      // Ground the AI detection with verified USDA FoodData Central nutrition facts
       final usdaMatch = await _nutritionService.lookupUsdaFood(usdaQuery, grams);
 
       if (usdaMatch != null) {
@@ -116,12 +196,15 @@ Return ONLY a valid JSON array where each object has these exact keys:
           ),
         );
       } else {
-        // Fallback if USDA has no matching entry for a specialized regional item
         final factor = grams / 100.0;
-        final kcal100 = (item['fallback_kcal_per_100g'] as num?)?.toDouble() ?? 0.0;
-        final pro100 = (item['fallback_protein_per_100g'] as num?)?.toDouble() ?? 0.0;
-        final carb100 = (item['fallback_carbs_per_100g'] as num?)?.toDouble() ?? 0.0;
-        final fat100 = (item['fallback_fat_per_100g'] as num?)?.toDouble() ?? 0.0;
+        final kcal100 =
+            (item['fallback_kcal_per_100g'] as num?)?.toDouble() ?? 0.0;
+        final pro100 =
+            (item['fallback_protein_per_100g'] as num?)?.toDouble() ?? 0.0;
+        final carb100 =
+            (item['fallback_carbs_per_100g'] as num?)?.toDouble() ?? 0.0;
+        final fat100 =
+            (item['fallback_fat_per_100g'] as num?)?.toDouble() ?? 0.0;
 
         results.add(
           MealEntry(
