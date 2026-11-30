@@ -5,6 +5,7 @@ import '../models/meal_entry.dart';
 
 class NutritionApiService {
   /// Fetches verified label macros from Open Food Facts using a product barcode.
+  /// Returns null cleanly if the barcode is not yet indexed (HTTP 404).
   Future<MealEntry?> lookupBarcode(String barcode, {double? customGrams}) async {
     final cleanBarcode = barcode.trim();
     if (cleanBarcode.isEmpty) return null;
@@ -20,17 +21,23 @@ class NutritionApiService {
       },
     );
 
+    if (response.statusCode == 404) {
+      return null; // Barcode not in Open Food Facts yet
+    }
+
     if (response.statusCode != 200) {
       throw Exception('Open Food Facts request failed (${response.statusCode})');
     }
 
     final data = jsonDecode(response.body) as Map<String, dynamic>;
     if (data['status'] != 1 || data['product'] == null) {
-      return null; // Barcode not found in database
+      return null;
     }
 
     final product = data['product'] as Map<String, dynamic>;
-    final nutriments = (product['nutriments'] as Map<String, dynamic>?) ?? {};
+    final rawNutriments = product['nutriments'];
+    final Map<String, dynamic> nutriments =
+        rawNutriments is Map<String, dynamic> ? rawNutriments : {};
 
     final productName = (product['product_name'] ??
             product['product_name_en'] ??
@@ -38,7 +45,6 @@ class NutritionApiService {
         .toString()
         .trim();
 
-    // Determine serving weight in grams (defaults to 100g if not specified)
     double weightGrams = customGrams ?? 100.0;
     if (customGrams == null) {
       final rawServing = product['serving_quantity'];
@@ -55,17 +61,39 @@ class NutritionApiService {
     final carbsPer100g = _readNum(nutriments, ['carbohydrates_100g', 'carbohydrates']);
     final fatPer100g = _readNum(nutriments, ['fat_100g', 'fat']);
 
-    final factor = weightGrams / 100.0;
+    final hasPer100g = kcalPer100g > 0 ||
+        proteinPer100g > 0 ||
+        carbsPer100g > 0 ||
+        fatPer100g > 0;
+
+    double calories;
+    double protein;
+    double carbs;
+    double fat;
+
+    if (hasPer100g) {
+      final factor = weightGrams / 100.0;
+      calories = kcalPer100g * factor;
+      protein = proteinPer100g * factor;
+      carbs = carbsPer100g * factor;
+      fat = fatPer100g * factor;
+    } else {
+      // Fallback to per-serving fields commonly used on supplement tubs
+      calories = _readNum(nutriments, ['energy-kcal_serving']);
+      protein = _readNum(nutriments, ['proteins_serving']);
+      carbs = _readNum(nutriments, ['carbohydrates_serving']);
+      fat = _readNum(nutriments, ['fat_serving']);
+    }
 
     return MealEntry(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       name: productName.isEmpty ? 'Packaged Product ($cleanBarcode)' : productName,
       dataSource: 'Open Food Facts (Barcode: $cleanBarcode)',
       weightGrams: weightGrams,
-      calories: kcalPer100g * factor,
-      protein: proteinPer100g * factor,
-      carbs: carbsPer100g * factor,
-      fat: fatPer100g * factor,
+      calories: calories,
+      protein: protein,
+      carbs: carbs,
+      fat: fat,
       timestamp: DateTime.now(),
     );
   }
@@ -97,7 +125,6 @@ class NutritionApiService {
     final foods = (data['foods'] as List<dynamic>?) ?? [];
     if (foods.isEmpty) return null;
 
-    // Prefer Foundation or SR Legacy records for highest accuracy on whole foods
     Map<String, dynamic> selectedFood = foods.first as Map<String, dynamic>;
     for (final item in foods) {
       final foodMap = item as Map<String, dynamic>;

@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
@@ -11,6 +13,7 @@ class BarcodeScannerScreen extends StatefulWidget {
 class _BarcodeScannerScreenState extends State<BarcodeScannerScreen> {
   final MobileScannerController _scannerController = MobileScannerController();
   final TextEditingController _manualBarcodeController = TextEditingController();
+  final ImagePicker _imagePicker = ImagePicker();
   bool _hasPopped = false;
 
   void _submitBarcode(String code) {
@@ -18,6 +21,54 @@ class _BarcodeScannerScreenState extends State<BarcodeScannerScreen> {
     if (trimmed.isEmpty || _hasPopped) return;
     _hasPopped = true;
     Navigator.of(context).pop(trimmed);
+  }
+
+  Future<void> _pickAndAnalyzeBarcodeImage() async {
+    if (kIsWeb) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Barcode image decoding works on Android/iOS. On laptop/web, enter the barcode digits below.',
+          ),
+        ),
+      );
+      return;
+    }
+
+    try {
+      final XFile? image = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+      );
+      if (image == null) return;
+
+      final BarcodeCapture? capture =
+          await _scannerController.analyzeImage(image.path);
+
+      if (capture != null && capture.barcodes.isNotEmpty) {
+        for (final barcode in capture.barcodes) {
+          final rawValue = barcode.rawValue;
+          if (rawValue != null && rawValue.isNotEmpty) {
+            _submitBarcode(rawValue);
+            return;
+          }
+        }
+      }
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Could not read a barcode from that image. Try a sharper photo or enter the digits manually.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Image barcode scan failed: $e')),
+      );
+    }
   }
 
   @override
@@ -33,6 +84,11 @@ class _BarcodeScannerScreenState extends State<BarcodeScannerScreen> {
       appBar: AppBar(
         title: const Text('Scan Product Barcode'),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.photo_library),
+            tooltip: 'Upload Barcode Image',
+            onPressed: _pickAndAnalyzeBarcodeImage,
+          ),
           IconButton(
             icon: const Icon(Icons.flash_on),
             tooltip: 'Toggle Flash',
@@ -75,8 +131,14 @@ class _BarcodeScannerScreenState extends State<BarcodeScannerScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                OutlinedButton.icon(
+                  onPressed: _pickAndAnalyzeBarcodeImage,
+                  icon: const Icon(Icons.image_search),
+                  label: const Text('Upload Barcode Photo from Gallery'),
+                ),
+                const SizedBox(height: 10),
                 const Text(
-                  'Point camera at barcode, or enter digits manually:',
+                  'Or enter barcode digits manually:',
                   style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
                 ),
                 const SizedBox(height: 8),

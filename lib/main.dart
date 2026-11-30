@@ -197,7 +197,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
       setState(() => _isLoading = false);
 
       if (productEntry == null) {
-        _showMessage('Barcode $barcode was not found in Open Food Facts.');
+        final customEntry = await _promptCustomProductForBarcode(barcode);
+        if (customEntry != null) {
+          await _confirmAndSaveItems([customEntry]);
+        }
         return;
       }
 
@@ -207,6 +210,150 @@ class _DashboardScreenState extends State<DashboardScreen> {
       setState(() => _isLoading = false);
       _showMessage('Barcode lookup error: $e');
     }
+  }
+
+  Future<MealEntry?> _promptCustomProductForBarcode(String barcode) async {
+    final nameController = TextEditingController(text: 'Creatine Monohydrate');
+    final gramsController = TextEditingController(text: '5');
+    final kcalController = TextEditingController(text: '0');
+    final proteinController = TextEditingController(text: '0');
+    final carbsController = TextEditingController(text: '0');
+    final fatController = TextEditingController(text: '0');
+
+    final MealEntry? entry = await showDialog<MealEntry>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Product Not in Database'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Barcode $barcode is not indexed in Open Food Facts yet. Enter the label details per serving:',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: nameController,
+                  decoration: const InputDecoration(
+                    labelText: 'Product Name',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: gramsController,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'Serving Weight (g)',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: kcalController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Calories',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: proteinController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Protein (g)',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: carbsController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Carbs (g)',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: fatController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'Fat (g)',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final name = nameController.text.trim();
+                final grams = double.tryParse(gramsController.text.trim()) ?? 5.0;
+                final kcal = double.tryParse(kcalController.text.trim()) ?? 0.0;
+                final pro = double.tryParse(proteinController.text.trim()) ?? 0.0;
+                final carbs = double.tryParse(carbsController.text.trim()) ?? 0.0;
+                final fat = double.tryParse(fatController.text.trim()) ?? 0.0;
+
+                Navigator.of(context).pop(
+                  MealEntry(
+                    id: DateTime.now().microsecondsSinceEpoch.toString(),
+                    name: name.isEmpty ? 'Supplement ($barcode)' : name,
+                    dataSource: 'Nutrition Label Entry (Barcode: $barcode)',
+                    weightGrams: grams,
+                    calories: kcal,
+                    protein: pro,
+                    carbs: carbs,
+                    fat: fat,
+                    timestamp: DateTime.now(),
+                  ),
+                );
+              },
+              child: const Text('Continue'),
+            ),
+          ],
+        );
+      },
+    );
+
+    nameController.dispose();
+    gramsController.dispose();
+    kcalController.dispose();
+    proteinController.dispose();
+    carbsController.dispose();
+    fatController.dispose();
+    return entry;
   }
 
   Future<void> _confirmAndSaveItems(List<MealEntry> items) async {
