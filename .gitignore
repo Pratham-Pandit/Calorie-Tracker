@@ -49,3 +49,6 @@ app.*.map.json
 
 # Secret API keys
 .env
+
+android/key.properties
+*.jks
