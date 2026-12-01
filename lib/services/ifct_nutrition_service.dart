@@ -36,6 +36,21 @@ class IfctFoodItem {
       fat100g: (json['fat_100g'] as num?)?.toDouble() ?? 0.0,
     );
   }
+
+  MealEntry toMealEntry(double weightGrams) {
+    final factor = weightGrams / 100.0;
+    return MealEntry(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      name: name,
+      dataSource: 'ICMR-NIN IFCT 2017 (Code: $code)',
+      weightGrams: weightGrams,
+      calories: kcal100g * factor,
+      protein: protein100g * factor,
+      carbs: carbs100g * factor,
+      fat: fat100g * factor,
+      timestamp: DateTime.now(),
+    );
+  }
 }
 
 class IfctNutritionService {
@@ -49,6 +64,66 @@ class IfctNutritionService {
         .map((e) => IfctFoodItem.fromJson(e as Map<String, dynamic>))
         .toList();
     return _cachedItems!;
+  }
+
+  int _scoreItem(IfctFoodItem item, String cleanQuery, Set<String> queryTokens) {
+    int score = 0;
+    final lowerName = item.name.toLowerCase();
+
+    if (lowerName == cleanQuery) {
+      score += 100;
+    } else if (lowerName.contains(cleanQuery)) {
+      score += 55;
+    }
+
+    for (final alias in item.aliases) {
+      if (alias == cleanQuery) {
+        score += 95;
+      } else if (cleanQuery.contains(alias) || alias.contains(cleanQuery)) {
+        score += 65;
+      } else {
+        final aliasTokens = alias
+            .split(RegExp(r'[^a-z0-9]+'))
+            .where((t) => t.length >= 2)
+            .toSet();
+        final overlap = queryTokens.intersection(aliasTokens).length;
+        if (overlap > 0) {
+          score += overlap * 30;
+        }
+      }
+    }
+    return score;
+  }
+
+  /// Returns matching offline IFCT 2017 items for interactive manual search.
+  Future<List<IfctFoodItem>> searchIfctFoods(
+    String query, {
+    bool strictVegOnly = false,
+  }) async {
+    final items = await _loadDataset();
+    final filtered =
+        strictVegOnly ? items.where((i) => i.isVeg).toList() : items;
+
+    final cleanQuery = query.trim().toLowerCase();
+    if (cleanQuery.isEmpty) {
+      return filtered;
+    }
+
+    final queryTokens = cleanQuery
+        .split(RegExp(r'[^a-z0-9]+'))
+        .where((t) => t.length >= 2)
+        .toSet();
+
+    final scored = <MapEntry<IfctFoodItem, int>>[];
+    for (final item in filtered) {
+      final score = _scoreItem(item, cleanQuery, queryTokens);
+      if (score >= 25) {
+        scored.add(MapEntry(item, score));
+      }
+    }
+
+    scored.sort((a, b) => b.value.compareTo(a.value));
+    return scored.map((e) => e.key).toList();
   }
 
   /// Searches the bundled ICMR-NIN IFCT 2017 dataset offline and returns a
@@ -73,32 +148,7 @@ class IfctNutritionService {
     for (final item in items) {
       if (strictVegOnly && !item.isVeg) continue;
 
-      int score = 0;
-      final lowerName = item.name.toLowerCase();
-
-      if (lowerName == cleanQuery) {
-        score += 100;
-      } else if (lowerName.contains(cleanQuery)) {
-        score += 55;
-      }
-
-      for (final alias in item.aliases) {
-        if (alias == cleanQuery) {
-          score += 95;
-        } else if (cleanQuery.contains(alias) || alias.contains(cleanQuery)) {
-          score += 65;
-        } else {
-          final aliasTokens = alias
-              .split(RegExp(r'[^a-z0-9]+'))
-              .where((t) => t.length >= 3)
-              .toSet();
-          final overlap = queryTokens.intersection(aliasTokens).length;
-          if (overlap > 0) {
-            score += overlap * 30;
-          }
-        }
-      }
-
+      final score = _scoreItem(item, cleanQuery, queryTokens);
       if (score > bestScore) {
         bestScore = score;
         bestMatch = item;
@@ -109,18 +159,6 @@ class IfctNutritionService {
       return null;
     }
 
-    final factor = weightGrams / 100.0;
-
-    return MealEntry(
-      id: DateTime.now().microsecondsSinceEpoch.toString(),
-      name: bestMatch.name,
-      dataSource: 'ICMR-NIN IFCT 2017 (Code: ${bestMatch.code})',
-      weightGrams: weightGrams,
-      calories: bestMatch.kcal100g * factor,
-      protein: bestMatch.protein100g * factor,
-      carbs: bestMatch.carbs100g * factor,
-      fat: bestMatch.fat100g * factor,
-      timestamp: DateTime.now(),
-    );
+    return bestMatch.toMealEntry(weightGrams);
   }
 }

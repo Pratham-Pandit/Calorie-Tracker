@@ -1,14 +1,18 @@
 import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'models/meal_entry.dart';
 import 'screens/barcode_scanner_screen.dart';
 import 'services/gemini_vision_service.dart';
 import 'services/nutrition_api_service.dart';
 import 'services/storage_service.dart';
+import 'services/user_profile_service.dart';
+import 'widgets/food_search_presets_sheet.dart';
+import 'widgets/maintenance_calculator_sheet.dart';
 import 'widgets/scan_result_sheet.dart';
+import 'widgets/weekly_trend_chart.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -54,12 +58,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
   final StorageService _storageService = StorageService();
   final NutritionApiService _nutritionService = NutritionApiService();
   final GeminiVisionService _geminiService = GeminiVisionService();
+  final UserProfileService _profileService = UserProfileService();
   final ImagePicker _imagePicker = ImagePicker();
 
   List<MealEntry> _allMeals = [];
   TimeFilter _selectedFilter = TimeFilter.day;
   PlateType _selectedPlateType = PlateType.mix;
-  double _dailyCalorieGoal = 1800.0;
+  UserNutritionTargets _targets = UserNutritionTargets.defaults();
   bool _isLoading = false;
   String _loadingMessage = '';
 
@@ -67,7 +72,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void initState() {
     super.initState();
     _loadMeals();
+    _loadSavedTargets();
     _initPlatePreferenceAndRecover();
+  }
+
+  Future<void> _loadSavedTargets() async {
+    final saved = await _profileService.loadTargets();
+    if (!mounted) return;
+    setState(() => _targets = saved);
   }
 
   Future<void> _initPlatePreferenceAndRecover() async {
@@ -110,8 +122,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     });
   }
 
-  /// Recovers a captured camera/gallery photo if Android destroyed MainActivity
-  /// while the external camera app was open.
   Future<void> _recoverLostImage() async {
     if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
     try {
@@ -187,6 +197,42 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (lowerName.endsWith('.png')) return 'image/png';
     if (lowerName.endsWith('.webp')) return 'image/webp';
     return 'image/jpeg';
+  }
+
+  Future<void> _openMaintenanceCalculator() async {
+    final UserNutritionTargets? updated =
+        await showModalBottomSheet<UserNutritionTargets>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => MaintenanceCalculatorSheet(initialTargets: _targets),
+    );
+
+    if (updated != null && mounted) {
+      await _profileService.saveTargets(updated);
+      setState(() => _targets = updated);
+      _showMessage(
+        'Saved daily target: ${updated.targetCalories.toStringAsFixed(0)} kcal (Maintenance: ${updated.maintenanceCalories.toStringAsFixed(0)} kcal)',
+      );
+    }
+  }
+
+  Future<void> _openSearchAndPresets() async {
+    final MealEntry? selectedEntry = await showModalBottomSheet<MealEntry>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => const FoodSearchPresetsSheet(),
+    );
+
+    if (selectedEntry != null && mounted) {
+      await _storageService.addMeal(selectedEntry);
+      await _loadMeals();
+      _showMessage('Logged ${selectedEntry.name}');
+    }
+  }
+
+  Future<void> _saveMealAsFavorite(MealEntry meal) async {
+    await _profileService.savePreset(meal);
+    _showMessage('Saved "${meal.name}" to 1-Tap Favorites');
   }
 
   Future<void> _startLabelPhotoFlow({String? fallbackProductName}) async {
@@ -321,7 +367,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       subtitle: Text(
                         'Scanning as ${_selectedPlateType.displayLabel} plate (or Nutrition Facts label)',
                       ),
-                      onTap: () => Navigator.of(sheetContext).pop(ImageSource.camera),
+                      onTap: () =>
+                          Navigator.of(sheetContext).pop(ImageSource.camera),
                     ),
                     ListTile(
                       leading: const Icon(Icons.photo_library),
@@ -329,7 +376,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       subtitle: const Text(
                         'Supports meal photos or Nutrition Facts labels',
                       ),
-                      onTap: () => Navigator.of(sheetContext).pop(ImageSource.gallery),
+                      onTap: () =>
+                          Navigator.of(sheetContext).pop(ImageSource.gallery),
                     ),
                   ],
                 ),
@@ -769,49 +817,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _showMessage('Removed ${entry.name}');
   }
 
-  Future<void> _editDailyGoal() async {
-    final controller = TextEditingController(
-      text: _dailyCalorieGoal.toStringAsFixed(0),
-    );
-
-    final double? updatedGoal = await showDialog<double>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: const Text('Daily Calorie Target'),
-          content: TextField(
-            controller: controller,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              labelText: 'Target (kcal)',
-              border: OutlineInputBorder(),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final val = double.tryParse(controller.text.trim());
-                if (val != null && val > 0) {
-                  Navigator.of(context).pop(val);
-                }
-              },
-              child: const Text('Save'),
-            ),
-          ],
-        );
-      },
-    );
-
-    controller.dispose();
-    if (updatedGoal != null && mounted) {
-      setState(() => _dailyCalorieGoal = updatedGoal);
-    }
-  }
-
   String _formatTimestamp(DateTime dt) {
     const months = [
       'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -826,7 +831,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget build(BuildContext context) {
     final meals = _filteredMeals;
     final summary = MacroSummary.fromEntries(meals);
-    final progress = (summary.calories / _dailyCalorieGoal).clamp(0.0, 1.0);
+    final dailyGoal = _targets.targetCalories;
+    final progress = (summary.calories / dailyGoal).clamp(0.0, 1.0);
 
     return Stack(
       children: [
@@ -835,9 +841,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
             title: const Text('Calorie & Macro Tracker'),
             actions: [
               IconButton(
-                icon: const Icon(Icons.tune),
-                tooltip: 'Set Daily Calorie Target',
-                onPressed: _editDailyGoal,
+                icon: const Icon(Icons.calculate_outlined),
+                tooltip: 'Maintenance Calorie & Target Calculator',
+                onPressed: _openMaintenanceCalculator,
               ),
             ],
           ),
@@ -876,11 +882,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                 fontWeight: FontWeight.bold,
                               ),
                             ),
-                            Text(
-                              '${summary.mealCount} items',
-                              style: TextStyle(
-                                color: Theme.of(context).colorScheme.secondary,
-                                fontWeight: FontWeight.w600,
+                            InkWell(
+                              onTap: _openMaintenanceCalculator,
+                              borderRadius: BorderRadius.circular(8),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                child: Text(
+                                  'TDEE: ${_targets.maintenanceCalories.toStringAsFixed(0)} kcal',
+                                  style: TextStyle(
+                                    color:
+                                        Theme.of(context).colorScheme.primary,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
                               ),
                             ),
                           ],
@@ -888,10 +906,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         const SizedBox(height: 12),
                         Text(
                           _selectedFilter == TimeFilter.day
-                              ? '${summary.calories.toStringAsFixed(0)} / ${_dailyCalorieGoal.toStringAsFixed(0)} kcal'
-                              : '${summary.calories.toStringAsFixed(0)} kcal total',
+                              ? '${summary.calories.toStringAsFixed(0)} / ${dailyGoal.toStringAsFixed(0)} kcal'
+                              : '${summary.calories.toStringAsFixed(0)} kcal total (${summary.mealCount} items)',
                           style: const TextStyle(
-                            fontSize: 24,
+                            fontSize: 23,
                             fontWeight: FontWeight.bold,
                           ),
                         ),
@@ -910,16 +928,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             _MacroBadge(
                               label: 'Protein',
                               grams: summary.protein,
+                              targetGrams: _selectedFilter == TimeFilter.day
+                                  ? _targets.targetProtein
+                                  : null,
                               color: Colors.blue,
                             ),
                             _MacroBadge(
                               label: 'Carbs',
                               grams: summary.carbs,
+                              targetGrams: _selectedFilter == TimeFilter.day
+                                  ? _targets.targetCarbs
+                                  : null,
                               color: Colors.orange,
                             ),
                             _MacroBadge(
                               label: 'Fat',
                               grams: summary.fat,
+                              targetGrams: _selectedFilter == TimeFilter.day
+                                  ? _targets.targetFat
+                                  : null,
                               color: Colors.purple,
                             ),
                           ],
@@ -928,6 +955,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                   ),
                 ),
+                if (_selectedFilter == TimeFilter.week)
+                  WeeklyTrendChart(
+                    allMeals: _allMeals,
+                    dailyCalorieTarget: dailyGoal,
+                  ),
                 const SizedBox(height: 16),
                 Row(
                   children: [
@@ -935,19 +967,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       child: FilledButton.icon(
                         onPressed: () => _startFoodPhotoFlow(),
                         icon: const Icon(Icons.camera_alt),
-                        label: const Text('Scan Food Photo'),
+                        label: const Text('Scan Photo'),
                         style: FilledButton.styleFrom(
                           padding: const EdgeInsets.symmetric(vertical: 14),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 12),
+                    const SizedBox(width: 10),
                     Expanded(
                       child: FilledButton.tonalIcon(
                         onPressed: _startBarcodeFlow,
                         icon: const Icon(Icons.qr_code_scanner),
-                        label: const Text('Scan Barcode'),
+                        label: const Text('Barcode'),
                         style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _openSearchAndPresets,
+                        icon: const Icon(Icons.search),
+                        label: const Text('Search'),
+                        style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(vertical: 14),
                         ),
                       ),
@@ -961,7 +1004,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 14,
-                      vertical: 11,
+                      vertical: 10,
                     ),
                     decoration: BoxDecoration(
                       color: Theme.of(context)
@@ -970,9 +1013,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           .withValues(alpha: 0.55),
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
-                        color: Theme.of(context)
-                            .colorScheme
-                            .outlineVariant,
+                        color: Theme.of(context).colorScheme.outlineVariant,
                       ),
                     ),
                     child: Row(
@@ -985,7 +1026,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         const SizedBox(width: 10),
                         const Expanded(
                           child: Text(
-                            'Tip: Use Scan Barcode for packaged foods (chocolates, bars, snacks) for exact net weight & label macros—photo scan estimates portion size visually.',
+                            'Tip: Use Barcode for packaged foods for exact net weight & label macros—use Search to 1-tap log saved favorites.',
                             style: TextStyle(fontSize: 12.5, height: 1.3),
                           ),
                         ),
@@ -1004,7 +1045,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     padding: EdgeInsets.symmetric(vertical: 32),
                     child: Center(
                       child: Text(
-                        'No meals logged for this period yet.\nTap a scan button above to analyze a food or product.',
+                        'No meals logged for this period yet.\nTap Scan Photo, Barcode, or Search above.',
                         textAlign: TextAlign.center,
                       ),
                     ),
@@ -1035,10 +1076,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             ),
                           ],
                         ),
-                        trailing: IconButton(
-                          icon: const Icon(Icons.delete_outline),
-                          tooltip: 'Delete entry',
-                          onPressed: () => _deleteEntry(meal),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              icon: const Icon(Icons.star_border, size: 20),
+                              tooltip: 'Save to 1-Tap Favorites',
+                              onPressed: () => _saveMealAsFavorite(meal),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline, size: 20),
+                              tooltip: 'Delete entry',
+                              onPressed: () => _deleteEntry(meal),
+                            ),
+                          ],
                         ),
                       ),
                     ),
@@ -1079,18 +1130,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
 class _MacroBadge extends StatelessWidget {
   final String label;
   final double grams;
+  final double? targetGrams;
   final Color color;
 
   const _MacroBadge({
     required this.label,
     required this.grams,
+    this.targetGrams,
     required this.color,
   });
 
   @override
   Widget build(BuildContext context) {
+    final valueText = targetGrams != null
+        ? '${grams.toStringAsFixed(0)}/${targetGrams!.toStringAsFixed(0)}g'
+        : '${grams.toStringAsFixed(1)}g';
+
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(10),
@@ -1098,10 +1155,10 @@ class _MacroBadge extends StatelessWidget {
       child: Column(
         children: [
           Text(
-            '${grams.toStringAsFixed(1)}g',
+            valueText,
             style: TextStyle(
               fontWeight: FontWeight.bold,
-              fontSize: 16,
+              fontSize: 15,
               color: color,
             ),
           ),
