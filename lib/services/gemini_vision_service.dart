@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 import '../models/meal_entry.dart';
+import 'ifct_nutrition_service.dart';
 import 'nutrition_api_service.dart';
 
 enum PlateType { veg, nonVeg, mix }
@@ -27,7 +28,7 @@ extension PlateTypeLabel on PlateType {
 DIETARY CONSTRAINT — STRICTLY VEGETARIAN (VEG):
 The user explicitly marked this entire plate as 100% VEGETARIAN.
 - NEVER classify any item as chicken, mutton, lamb, beef, pork, fish, prawns, seafood, or egg.
-- Visually similar dishes (such as tikka, gravy curry, biryani, kebab, kofta, patty, or nuggets) MUST be identified as vegetarian dishes (for example: "Paneer Tikka", "Soya Chaap Curry", "Mushroom Masala", "Veg Biryani", "Aloo Tikki") and paired with vegetarian USDA search queries.
+- Visually similar dishes (such as tikka, gravy curry, biryani, kebab, kofta, patty, or nuggets) MUST be identified as vegetarian dishes (for example: "Paneer Tikka", "Soya Chaap Curry", "Mushroom Masala", "Veg Biryani", "Aloo Tikki") and paired with vegetarian search queries.
 ''';
       case PlateType.nonVeg:
         return '''
@@ -58,6 +59,7 @@ class EdibilityVerdict {
 }
 
 class GeminiVisionService {
+  final IfctNutritionService _ifctService = IfctNutritionService();
   final NutritionApiService _nutritionService = NutritionApiService();
 
   static const String _apiHost = 'generativelanguage.googleapis.com';
@@ -108,7 +110,7 @@ class GeminiVisionService {
   }
 
   /// Reads the exact printed Nutrition Facts / Nutritional Information table
-  /// from a package photo without overriding values with generic USDA data.
+  /// from a package photo without overriding values with generic database data.
   Future<MealEntry?> analyzeNutritionLabel({
     required Uint8List imageBytes,
     required String mimeType,
@@ -414,8 +416,8 @@ Return ONLY a valid JSON object with these exact keys:
   }
 
   /// Analyzes an image of food/dishes OR a printed Nutrition Facts label.
-  /// If a Nutrition Facts table is detected, exact printed label numbers are
-  /// returned directly without overriding them with generic USDA entries.
+  /// Grounds Indian dishes against offline ICMR-NIN IFCT 2017 first, then
+  /// falls back to USDA FoodData Central and Gemini portion estimates.
   Future<List<MealEntry>> analyzeFoodImage({
     required Uint8List imageBytes,
     required String mimeType,
@@ -427,7 +429,7 @@ Return ONLY a valid JSON object with these exact keys:
     }
 
     final prompt = '''
-You are a precision nutrition vision assistant. Analyze this image:
+You are a precision nutrition vision assistant specialized in Indian and global foods. Analyze this image:
 
 CASE A — PRINTED NUTRITION FACTS / NUTRITIONAL INFORMATION LABEL:
 If the image shows a printed Nutrition Facts / Nutritional Information table on a package:
@@ -439,15 +441,16 @@ If the image shows a printed Nutrition Facts / Nutritional Information table on 
 CASE B — FOOD / MEAL / FRUIT / BEVERAGE PHOTO:
 If the image shows actual food or dishes (not a nutrition table):
 - Set "is_label_scan": false.
-- Identify every distinct edible food component separately so it can be matched against USDA FoodData Central.
+- Identify every distinct edible food component separately so it can be matched against the Indian ICMR-NIN IFCT 2017 dataset or USDA FoodData Central.
 - If no food or edible item is visible (e.g., batteries, electronics, non-food objects), return [].
 
 ${plateType.promptInstruction}
 
 Return ONLY a valid JSON array where each object has these exact keys:
 - "is_label_scan": boolean
-- "display_name": Clear human-readable name of the food or product
-- "usda_query": Simple English search term for USDA FoodData Central (empty string "" if is_label_scan is true)
+- "display_name": Clear human-readable name of the food or product (e.g., "Paneer Tikka", "Whole Wheat Roti", "Chole", "Boiled Egg Whites")
+- "ifct_query": Common Indian dish or ingredient name for ICMR-NIN IFCT 2017 matching (e.g., "paneer", "roti", "chole", "toor dal", "steamed rice", "boiled egg white", "chicken curry")
+- "usda_query": Simple generic English search term for USDA FoodData Central fallback (e.g., "paneer cheese", "whole wheat bread", "chickpeas cooked")
 - "estimated_grams": Serving or portion weight in grams as a number
 - "exact_calories": Exact printed kcal for that serving when is_label_scan is true (0 otherwise)
 - "exact_protein": Exact printed protein in grams when is_label_scan is true (0 otherwise)
@@ -531,6 +534,32 @@ Return ONLY a valid JSON array where each object has these exact keys:
         continue;
       }
 
+      // 1. Primary lookup: Offline ICMR-NIN IFCT 2017 Indian food dataset
+      final ifctQuery = (item['ifct_query'] ?? displayName).toString();
+      final ifctMatch = await _ifctService.lookupIfctFood(
+        ifctQuery,
+        grams,
+        strictVegOnly: plateType == PlateType.veg,
+      );
+
+      if (ifctMatch != null) {
+        results.add(
+          MealEntry(
+            id: '${DateTime.now().microsecondsSinceEpoch}_${results.length}',
+            name: '$displayName (${ifctMatch.name})',
+            dataSource: ifctMatch.dataSource,
+            weightGrams: ifctMatch.weightGrams,
+            calories: ifctMatch.calories,
+            protein: ifctMatch.protein,
+            carbs: ifctMatch.carbs,
+            fat: ifctMatch.fat,
+            timestamp: DateTime.now(),
+          ),
+        );
+        continue;
+      }
+
+      // 2. Secondary lookup: USDA FoodData Central for non-IFCT / global foods
       final usdaQuery = (item['usda_query'] ?? displayName).toString();
       final usdaMatch = await _nutritionService.lookupUsdaFood(usdaQuery, grams);
 
@@ -549,6 +578,7 @@ Return ONLY a valid JSON array where each object has these exact keys:
           ),
         );
       } else {
+        // 3. Fallback: Gemini Vision per-100g portion estimate
         final factor = grams / 100.0;
         final kcal100 =
             (item['fallback_kcal_per_100g'] as num?)?.toDouble() ?? 0.0;

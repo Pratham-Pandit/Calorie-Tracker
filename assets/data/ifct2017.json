@@ -1,0 +1,342 @@
+[
+  {
+    "code": "A001",
+    "name": "Wheat Flour, Whole (Atta)",
+    "aliases": ["roti", "chapati", "phulka", "whole wheat roti", "atta roti", "paratha"],
+    "is_veg": true,
+    "kcal_100g": 320.0,
+    "protein_100g": 10.57,
+    "carbs_100g": 64.17,
+    "fat_100g": 1.53
+  },
+  {
+    "code": "A015",
+    "name": "Rice, Raw, Milled (Cooked Equivalent Base)",
+    "aliases": ["steamed rice", "white rice", "plain rice", "chawal", "jeera rice", "basmati rice"],
+    "is_veg": true,
+    "kcal_100g": 130.0,
+    "protein_100g": 2.69,
+    "carbs_100g": 28.17,
+    "fat_100g": 0.28
+  },
+  {
+    "code": "A018",
+    "name": "Rice, Parboiled, Milled (Idli / Dosa Base)",
+    "aliases": ["idli", "plain dosa", "masala dosa", "uttapam", "parboiled rice"],
+    "is_veg": true,
+    "kcal_100g": 146.0,
+    "protein_100g": 3.4,
+    "carbs_100g": 31.2,
+    "fat_100g": 0.6
+  },
+  {
+    "code": "A020",
+    "name": "Semolina, Wheat (Suji / Rava)",
+    "aliases": ["upma", "rava upma", "suji", "semolina", "rava idli"],
+    "is_veg": true,
+    "kcal_100g": 132.0,
+    "protein_100g": 3.5,
+    "carbs_100g": 22.8,
+    "fat_100g": 2.9
+  },
+  {
+    "code": "A022",
+    "name": "Oats, Rolled / Whole Grain",
+    "aliases": ["oats", "oatmeal", "masala oats", "rolled oats", "porridge"],
+    "is_veg": true,
+    "kcal_100g": 374.0,
+    "protein_100g": 13.6,
+    "carbs_100g": 62.8,
+    "fat_100g": 7.6
+  },
+  {
+    "code": "A025",
+    "name": "Rice Flakes (Poha)",
+    "aliases": ["poha", "kanda poha", "flattened rice", "chivda"],
+    "is_veg": true,
+    "kcal_100g": 158.0,
+    "protein_100g": 3.1,
+    "carbs_100g": 29.4,
+    "fat_100g": 3.2
+  },
+  {
+    "code": "A028",
+    "name": "Whole Wheat Brown Bread",
+    "aliases": ["brown bread", "whole wheat bread", "multigrain bread", "toast", "bread slice"],
+    "is_veg": true,
+    "kcal_100g": 247.0,
+    "protein_100g": 9.2,
+    "carbs_100g": 45.6,
+    "fat_100g": 2.8
+  },
+  {
+    "code": "B001",
+    "name": "Bengal Gram, Whole (Chole / Kabuli Chana, Cooked)",
+    "aliases": ["chole", "chana masala", "kabuli chana", "chickpeas", "boiled chana", "kala chana"],
+    "is_veg": true,
+    "kcal_100g": 164.0,
+    "protein_100g": 8.86,
+    "carbs_100g": 27.42,
+    "fat_100g": 2.59
+  },
+  {
+    "code": "B004",
+    "name": "Red Gram, Dal (Toor / Arhar Dal, Cooked)",
+    "aliases": ["toor dal", "arhar dal", "dal tadka", "dal fry", "yellow dal", "sambar", "dal"],
+    "is_veg": true,
+    "kcal_100g": 118.0,
+    "protein_100g": 6.8,
+    "carbs_100g": 18.5,
+    "fat_100g": 1.9
+  },
+  {
+    "code": "B006",
+    "name": "Green Gram, Whole (Moong / Sprouted Moong)",
+    "aliases": ["moong", "sprouted moong", "moong sprouts", "green gram", "moong dal", "moong salad"],
+    "is_veg": true,
+    "kcal_100g": 105.0,
+    "protein_100g": 7.6,
+    "carbs_100g": 17.8,
+    "fat_100g": 0.5
+  },
+  {
+    "code": "B009",
+    "name": "Black Gram, Whole (Dal Makhani / Urad Dal)",
+    "aliases": ["dal makhani", "urad dal", "black dal", "maa ki dal"],
+    "is_veg": true,
+    "kcal_100g": 152.0,
+    "protein_100g": 6.9,
+    "carbs_100g": 17.4,
+    "fat_100g": 6.1
+  },
+  {
+    "code": "B012",
+    "name": "Rajmah, Red (Kidney Beans Curry, Cooked)",
+    "aliases": ["rajma", "rajmah", "rajma masala", "kidney beans"],
+    "is_veg": true,
+    "kcal_100g": 140.0,
+    "protein_100g": 7.9,
+    "carbs_100g": 22.1,
+    "fat_100g": 2.1
+  },
+  {
+    "code": "B014",
+    "name": "Soya Chunk / Soya Chaap (Textured Soy Protein)",
+    "aliases": ["soya chunks", "soya chaap", "soybean", "nutrela", "soya curry"],
+    "is_veg": true,
+    "kcal_100g": 345.0,
+    "protein_100g": 52.0,
+    "carbs_100g": 33.0,
+    "fat_100g": 0.5
+  },
+  {
+    "code": "L001",
+    "name": "Paneer (Indian Cottage Cheese)",
+    "aliases": ["paneer", "paneer tikka", "palak paneer", "matar paneer", "kadai paneer", "paneer bhurji", "shahi paneer", "cottage cheese"],
+    "is_veg": true,
+    "kcal_100g": 265.0,
+    "protein_100g": 18.3,
+    "carbs_100g": 3.4,
+    "fat_100g": 20.8
+  },
+  {
+    "code": "L003",
+    "name": "Milk, Cow / Toned Milk",
+    "aliases": ["milk", "toned milk", "cow milk", "chai", "milk tea", "coffee with milk"],
+    "is_veg": true,
+    "kcal_100g": 60.0,
+    "protein_100g": 3.2,
+    "carbs_100g": 4.8,
+    "fat_100g": 3.1
+  },
+  {
+    "code": "L005",
+    "name": "Curd, Cow's Milk (Dahi / Plain Yogurt)",
+    "aliases": ["curd", "dahi", "yogurt", "raita", "boondi raita", "greek yogurt"],
+    "is_veg": true,
+    "kcal_100g": 60.0,
+    "protein_100g": 3.1,
+    "carbs_100g": 3.0,
+    "fat_100g": 4.0
+  },
+  {
+    "code": "L006",
+    "name": "Buttermilk (Chaas)",
+    "aliases": ["buttermilk", "chaas", "masala chaas", "lassi salted"],
+    "is_veg": true,
+    "kcal_100g": 22.0,
+    "protein_100g": 1.4,
+    "carbs_100g": 2.3,
+    "fat_100g": 0.8
+  },
+  {
+    "code": "L008",
+    "name": "Ghee, Cow / Clarified Butter",
+    "aliases": ["ghee", "desi ghee", "clarified butter", "butter"],
+    "is_veg": true,
+    "kcal_100g": 900.0,
+    "protein_100g": 0.0,
+    "carbs_100g": 0.0,
+    "fat_100g": 99.5
+  },
+  {
+    "code": "M001",
+    "name": "Egg, Poultry, Whole, Boiled",
+    "aliases": ["boiled egg", "whole egg", "egg", "omelette", "egg bhurji", "egg curry"],
+    "is_veg": false,
+    "kcal_100g": 155.0,
+    "protein_100g": 13.3,
+    "carbs_100g": 0.7,
+    "fat_100g": 10.6
+  },
+  {
+    "code": "M002",
+    "name": "Egg, Poultry, White, Boiled",
+    "aliases": ["egg white", "egg whites", "boiled egg whites", "albumen"],
+    "is_veg": false,
+    "kcal_100g": 52.0,
+    "protein_100g": 10.9,
+    "carbs_100g": 0.7,
+    "fat_100g": 0.2
+  },
+  {
+    "code": "M005",
+    "name": "Chicken, Breast, Skinless, Cooked / Grilled",
+    "aliases": ["chicken breast", "grilled chicken", "tandoori chicken", "chicken tikka", "boiled chicken"],
+    "is_veg": false,
+    "kcal_100g": 165.0,
+    "protein_100g": 31.0,
+    "carbs_100g": 0.0,
+    "fat_100g": 3.6
+  },
+  {
+    "code": "M007",
+    "name": "Chicken Curry (Indian Home Style)",
+    "aliases": ["chicken curry", "chicken masala", "butter chicken", "chicken gravy", "chicken biryani"],
+    "is_veg": false,
+    "kcal_100g": 178.0,
+    "protein_100g": 18.4,
+    "carbs_100g": 5.2,
+    "fat_100g": 9.4
+  },
+  {
+    "code": "M010",
+    "name": "Fish, Rohu / Pomfret, Cooked",
+    "aliases": ["fish curry", "fish fry", "rohu", "pomfret", "grilled fish", "surmai"],
+    "is_veg": false,
+    "kcal_100g": 142.0,
+    "protein_100g": 19.2,
+    "carbs_100g": 1.8,
+    "fat_100g": 6.4
+  },
+  {
+    "code": "M012",
+    "name": "Goat Meat / Mutton Curry, Cooked",
+    "aliases": ["mutton curry", "mutton", "lamb curry", "keema", "mutton biryani"],
+    "is_veg": false,
+    "kcal_100g": 215.0,
+    "protein_100g": 21.4,
+    "carbs_100g": 4.1,
+    "fat_100g": 12.6
+  },
+  {
+    "code": "C001",
+    "name": "Potato, Brown Skin (Aloo Sabzi / Boiled)",
+    "aliases": ["potato", "aloo", "aloo sabzi", "jeera aloo", "aloo gobhi", "boiled potato", "aloo tikki"],
+    "is_veg": true,
+    "kcal_100g": 97.0,
+    "protein_100g": 1.6,
+    "carbs_100g": 20.1,
+    "fat_100g": 0.9
+  },
+  {
+    "code": "C008",
+    "name": "Mixed Vegetable Curry / Bhaji (Sabzi)",
+    "aliases": ["bhaji", "pav bhaji", "mix veg", "mixed vegetable", "sabzi", "aloo matar", "bhindi", "cabbage"],
+    "is_veg": true,
+    "kcal_100g": 94.0,
+    "protein_100g": 2.4,
+    "carbs_100g": 11.2,
+    "fat_100g": 4.3
+  },
+  {
+    "code": "C015",
+    "name": "Fresh Green Salad (Cucumber, Tomato, Onion)",
+    "aliases": ["salad", "kachumber", "cucumber", "tomato", "onion salad", "green salad"],
+    "is_veg": true,
+    "kcal_100g": 24.0,
+    "protein_100g": 1.1,
+    "carbs_100g": 4.8,
+    "fat_100g": 0.2
+  },
+  {
+    "code": "E001",
+    "name": "Banana, Ripe (Robusta / Yelakki)",
+    "aliases": ["banana", "kela", "ripe banana"],
+    "is_veg": true,
+    "kcal_100g": 110.0,
+    "protein_100g": 1.2,
+    "carbs_100g": 24.9,
+    "fat_100g": 0.3
+  },
+  {
+    "code": "E003",
+    "name": "Apple, Big, Fresh",
+    "aliases": ["apple", "seb", "red apple", "green apple"],
+    "is_veg": true,
+    "kcal_100g": 62.0,
+    "protein_100g": 0.3,
+    "carbs_100g": 14.5,
+    "fat_100g": 0.5
+  },
+  {
+    "code": "E006",
+    "name": "Mango, Ripe (Alphonso / Banganapalli)",
+    "aliases": ["mango", "aam", "ripe mango"],
+    "is_veg": true,
+    "kcal_100g": 74.0,
+    "protein_100g": 0.6,
+    "carbs_100g": 17.0,
+    "fat_100g": 0.4
+  },
+  {
+    "code": "E009",
+    "name": "Papaya, Ripe",
+    "aliases": ["papaya", "papita"],
+    "is_veg": true,
+    "kcal_100g": 32.0,
+    "protein_100g": 0.6,
+    "carbs_100g": 7.2,
+    "fat_100g": 0.1
+  },
+  {
+    "code": "E011",
+    "name": "Watermelon, Dark Green",
+    "aliases": ["watermelon", "tarbooz"],
+    "is_veg": true,
+    "kcal_100g": 20.0,
+    "protein_100g": 0.5,
+    "carbs_100g": 4.5,
+    "fat_100g": 0.1
+  },
+  {
+    "code": "H001",
+    "name": "Almonds (Badam)",
+    "aliases": ["almonds", "badam", "soaked almonds"],
+    "is_veg": true,
+    "kcal_100g": 609.0,
+    "protein_100g": 20.8,
+    "carbs_100g": 10.5,
+    "fat_100g": 58.9
+  },
+  {
+    "code": "H005",
+    "name": "Groundnut / Peanuts, Roasted",
+    "aliases": ["peanuts", "groundnut", "moongphali", "roasted peanuts"],
+    "is_veg": true,
+    "kcal_100g": 567.0,
+    "protein_100g": 25.3,
+    "carbs_100g": 16.1,
+    "fat_100g": 49.2
+  }
+]

@@ -27,3 +27,4 @@ flutter:
   uses-material-design: true
   assets:
     - .env
+    - assets/data/ifct2017.json
