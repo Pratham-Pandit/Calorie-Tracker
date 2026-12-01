@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'models/meal_entry.dart';
 import 'screens/barcode_scanner_screen.dart';
 import 'services/gemini_vision_service.dart';
@@ -45,6 +47,10 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
+  static const String _plateTypePrefKey = 'selected_plate_type_v1';
+  static const String _pendingLabelModeKey = 'pending_label_scan_mode_v1';
+  static const String _pendingLabelNameKey = 'pending_label_product_name_v1';
+
   final StorageService _storageService = StorageService();
   final NutritionApiService _nutritionService = NutritionApiService();
   final GeminiVisionService _geminiService = GeminiVisionService();
@@ -52,6 +58,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   List<MealEntry> _allMeals = [];
   TimeFilter _selectedFilter = TimeFilter.day;
+  PlateType _selectedPlateType = PlateType.mix;
   double _dailyCalorieGoal = 1800.0;
   bool _isLoading = false;
   String _loadingMessage = '';
@@ -60,6 +67,39 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void initState() {
     super.initState();
     _loadMeals();
+    _initPlatePreferenceAndRecover();
+  }
+
+  Future<void> _initPlatePreferenceAndRecover() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedName = prefs.getString(_plateTypePrefKey);
+    if (savedName != null && mounted) {
+      final restored = PlateType.values.firstWhere(
+        (t) => t.name == savedName,
+        orElse: () => PlateType.mix,
+      );
+      setState(() => _selectedPlateType = restored);
+    }
+    await _recoverLostImage();
+  }
+
+  Future<void> _savePlateType(PlateType type) async {
+    setState(() => _selectedPlateType = type);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_plateTypePrefKey, type.name);
+  }
+
+  Future<void> _setPendingLabelState({
+    required bool isLabelScan,
+    String? productName,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_pendingLabelModeKey, isLabelScan);
+    if (productName != null && productName.trim().isNotEmpty) {
+      await prefs.setString(_pendingLabelNameKey, productName.trim());
+    } else {
+      await prefs.remove(_pendingLabelNameKey);
+    }
   }
 
   Future<void> _loadMeals() async {
@@ -68,6 +108,41 @@ class _DashboardScreenState extends State<DashboardScreen> {
     setState(() {
       _allMeals = meals;
     });
+  }
+
+  /// Recovers a captured camera/gallery photo if Android destroyed MainActivity
+  /// while the external camera app was open.
+  Future<void> _recoverLostImage() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      final LostDataResponse response = await _imagePicker.retrieveLostData();
+      if (response.isEmpty) return;
+
+      final prefs = await SharedPreferences.getInstance();
+      final wasLabelScan = prefs.getBool(_pendingLabelModeKey) ?? false;
+      final savedLabelName = prefs.getString(_pendingLabelNameKey);
+      await _setPendingLabelState(isLabelScan: false);
+
+      final XFile? lostFile = response.file ??
+          (response.files != null && response.files!.isNotEmpty
+              ? response.files!.first
+              : null);
+
+      if (lostFile != null) {
+        if (wasLabelScan) {
+          await _analyzeLabelFile(
+            lostFile,
+            fallbackProductName: savedLabelName,
+          );
+        } else {
+          await _analyzePickedFile(lostFile);
+        }
+      } else if (response.exception != null) {
+        _showMessage('Camera recovery error: ${response.exception!.message}');
+      }
+    } catch (e) {
+      debugPrint('Lost data recovery skipped: $e');
+    }
   }
 
   List<MealEntry> get _filteredMeals {
@@ -114,28 +189,153 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return 'image/jpeg';
   }
 
-  Future<void> _startFoodPhotoFlow() async {
-    final ImageSource? source = await showModalBottomSheet<ImageSource>(
+  Future<void> _startLabelPhotoFlow({String? fallbackProductName}) async {
+    try {
+      await _setPendingLabelState(
+        isLabelScan: true,
+        productName: fallbackProductName,
+      );
+
+      final XFile? pickedFile = await _imagePicker.pickImage(
+        source: ImageSource.camera,
+        maxWidth: 1280,
+        imageQuality: 85,
+      );
+
+      await _setPendingLabelState(isLabelScan: false);
+      if (pickedFile == null) return;
+
+      await _analyzeLabelFile(
+        pickedFile,
+        fallbackProductName: fallbackProductName,
+      );
+    } catch (e) {
+      await _setPendingLabelState(isLabelScan: false);
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _showMessage('Label camera error: $e');
+    }
+  }
+
+  Future<void> _analyzeLabelFile(
+    XFile pickedFile, {
+    String? fallbackProductName,
+  }) async {
+    try {
+      if (!mounted) return;
+      setState(() {
+        _isLoading = true;
+        _loadingMessage = 'Reading exact numbers from Nutrition Facts label...';
+      });
+
+      final bytes = await pickedFile.readAsBytes();
+      final mimeType = _detectMimeType(pickedFile);
+
+      final labelEntry = await _geminiService.analyzeNutritionLabel(
+        imageBytes: bytes,
+        mimeType: mimeType,
+        fallbackProductName: fallbackProductName,
+      );
+
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+
+      if (labelEntry == null) {
+        _showMessage(
+          'Could not read a Nutrition Facts table from that photo. Ensure the nutrition box is sharp and well-lit.',
+        );
+        return;
+      }
+
+      await _confirmAndSaveItems([labelEntry]);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _showMessage('Label scan error: $e');
+    }
+  }
+
+  Future<void> _startFoodPhotoFlow([ImageSource? directSource]) async {
+    ImageSource? source = directSource;
+
+    source ??= await showModalBottomSheet<ImageSource>(
       context: context,
-      builder: (context) {
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ListTile(
-                leading: const Icon(Icons.camera_alt),
-                title: const Text('Take Food Photo (Camera)'),
-                subtitle: const Text('Best on Android phone'),
-                onTap: () => Navigator.of(context).pop(ImageSource.camera),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.only(top: 16, bottom: 8),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 16),
+                      child: Text(
+                        '1. Select Plate Type (Improves Dish Accuracy)',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: SegmentedButton<PlateType>(
+                        segments: const [
+                          ButtonSegment(
+                            value: PlateType.veg,
+                            icon: Icon(Icons.eco, size: 16, color: Colors.green),
+                            label: Text('Veg'),
+                          ),
+                          ButtonSegment(
+                            value: PlateType.nonVeg,
+                            icon: Icon(
+                              Icons.set_meal,
+                              size: 16,
+                              color: Colors.redAccent,
+                            ),
+                            label: Text('Non-Veg'),
+                          ),
+                          ButtonSegment(
+                            value: PlateType.mix,
+                            icon: Icon(Icons.restaurant, size: 16),
+                            label: Text('Mix'),
+                          ),
+                        ],
+                        selected: {_selectedPlateType},
+                        onSelectionChanged: (selection) async {
+                          final chosen = selection.first;
+                          await _savePlateType(chosen);
+                          setSheetState(() {});
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    const Divider(height: 1),
+                    ListTile(
+                      leading: const Icon(Icons.camera_alt),
+                      title: const Text('Take Food / Label Photo (Camera)'),
+                      subtitle: Text(
+                        'Scanning as ${_selectedPlateType.displayLabel} plate (or Nutrition Facts label)',
+                      ),
+                      onTap: () => Navigator.of(sheetContext).pop(ImageSource.camera),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.photo_library),
+                      title: const Text('Upload Image (Gallery / PC)'),
+                      subtitle: const Text(
+                        'Supports meal photos or Nutrition Facts labels',
+                      ),
+                      onTap: () => Navigator.of(sheetContext).pop(ImageSource.gallery),
+                    ),
+                  ],
+                ),
               ),
-              ListTile(
-                leading: const Icon(Icons.photo_library),
-                title: const Text('Upload Food Image (Gallery / PC)'),
-                subtitle: const Text('Works on both phone and laptop'),
-                onTap: () => Navigator.of(context).pop(ImageSource.gallery),
-              ),
-            ],
-          ),
+            );
+          },
         );
       },
     );
@@ -143,17 +343,30 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (source == null) return;
 
     try {
+      await _setPendingLabelState(isLabelScan: false);
+
       final XFile? pickedFile = await _imagePicker.pickImage(
         source: source,
-        maxWidth: 800,
-        imageQuality: 75,
+        maxWidth: 1280,
+        imageQuality: 85,
       );
 
       if (pickedFile == null) return;
+      await _analyzePickedFile(pickedFile);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _showMessage('Photo picker error: $e');
+    }
+  }
 
+  Future<void> _analyzePickedFile(XFile pickedFile) async {
+    try {
+      if (!mounted) return;
       setState(() {
         _isLoading = true;
-        _loadingMessage = 'Analyzing food & verifying with USDA database...';
+        _loadingMessage =
+            'Analyzing ${_selectedPlateType.displayLabel} meal / label...';
       });
 
       final bytes = await pickedFile.readAsBytes();
@@ -162,13 +375,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
       final detectedItems = await _geminiService.analyzeFoodImage(
         imageBytes: bytes,
         mimeType: mimeType,
+        plateType: _selectedPlateType,
       );
 
       if (!mounted) return;
       setState(() => _isLoading = false);
 
       if (detectedItems.isEmpty) {
-        _showMessage('No food items detected in that image. Try a clearer photo.');
+        _showMessage(
+          'No edible food items detected in that image. Macro logging is disabled for non-food items.',
+        );
         return;
       }
 
@@ -192,23 +408,43 @@ class _DashboardScreenState extends State<DashboardScreen> {
     try {
       setState(() {
         _isLoading = true;
-        _loadingMessage = 'Looking up barcode $barcode in Open Food Facts...';
+        _loadingMessage = 'Looking up barcode $barcode & verifying product...';
       });
 
-      final productEntry = await _nutritionService.lookupBarcode(barcode);
+      final outcome =
+          await _nutritionService.lookupBarcodeWithEdibilityCheck(barcode);
 
       if (!mounted) return;
       setState(() => _isLoading = false);
 
-      if (productEntry == null) {
-        final customEntry = await _promptCustomProductForBarcode(barcode);
+      if (outcome.type == BarcodeOutcomeType.foundEdible &&
+          outcome.mealEntry != null) {
+        await _confirmAndSaveItems([outcome.mealEntry!]);
+        return;
+      }
+
+      if (outcome.type == BarcodeOutcomeType.notEdible) {
+        await _showNotEdibleDialog(
+          barcode: barcode,
+          productName: outcome.detectedName ?? 'Scanned Item',
+          reason: outcome.reason ??
+              'This item is not edible. Macro logging is disabled.',
+        );
+        return;
+      }
+
+      if (outcome.detectedName != null && outcome.detectedName!.isNotEmpty) {
+        final customEntry = await _promptCustomProductForBarcode(
+          barcode,
+          prefilledName: outcome.detectedName!,
+        );
         if (customEntry != null) {
           await _confirmAndSaveItems([customEntry]);
         }
         return;
       }
 
-      await _confirmAndSaveItems([productEntry]);
+      await _verifyUnknownBarcodeProduct(barcode);
     } catch (e) {
       if (!mounted) return;
       setState(() => _isLoading = false);
@@ -216,8 +452,155 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
-  Future<MealEntry?> _promptCustomProductForBarcode(String barcode) async {
-    final nameController = TextEditingController(text: 'Creatine Monohydrate');
+  Future<void> _showNotEdibleDialog({
+    required String barcode,
+    required String productName,
+    required String reason,
+  }) async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          icon: const Icon(
+            Icons.block,
+            color: Colors.redAccent,
+            size: 40,
+          ),
+          title: const Text('Not an Edible Item'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Detected: $productName (Barcode: $barcode)',
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 8),
+              Text(reason),
+              const SizedBox(height: 10),
+              const Text(
+                'Macro entry is disabled for non-food items.',
+                style: TextStyle(fontSize: 13, color: Colors.black54),
+              ),
+            ],
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Close'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Future<void> _verifyUnknownBarcodeProduct(String barcode) async {
+    final nameController = TextEditingController();
+
+    final String? actionOrName = await showDialog<String>(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          title: const Text('Unrecognized Barcode'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Barcode $barcode was not found in online databases. Scan its Nutrition Facts label directly or enter the product name to verify:',
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: nameController,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: const InputDecoration(
+                    labelText: 'Product Name (e.g., Ice Cream, Creatine)',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancel'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => Navigator.of(context).pop('__SCAN_LABEL__'),
+              icon: const Icon(Icons.document_scanner, size: 18),
+              label: const Text('Scan Label Photo'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final entered = nameController.text.trim();
+                if (entered.isEmpty) return;
+                Navigator.of(context).pop(entered);
+              },
+              child: const Text('Verify Name'),
+            ),
+          ],
+        );
+      },
+    );
+
+    final typedName = nameController.text.trim();
+    nameController.dispose();
+
+    if (actionOrName == null || actionOrName.isEmpty) return;
+
+    if (actionOrName == '__SCAN_LABEL__') {
+      await _startLabelPhotoFlow(
+        fallbackProductName: typedName.isNotEmpty ? typedName : null,
+      );
+      return;
+    }
+
+    try {
+      setState(() {
+        _isLoading = true;
+        _loadingMessage = 'Verifying if "$actionOrName" is edible...';
+      });
+
+      final verdict = await _geminiService.classifyProductEdibility(
+        productName: actionOrName,
+      );
+
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+
+      if (!verdict.isEdible) {
+        await _showNotEdibleDialog(
+          barcode: barcode,
+          productName: verdict.normalizedName,
+          reason: verdict.reason,
+        );
+        return;
+      }
+
+      final customEntry = await _promptCustomProductForBarcode(
+        barcode,
+        prefilledName: verdict.normalizedName,
+      );
+      if (customEntry != null) {
+        await _confirmAndSaveItems([customEntry]);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _showMessage('Product verification error: $e');
+    }
+  }
+
+  Future<MealEntry?> _promptCustomProductForBarcode(
+    String barcode, {
+    String prefilledName = '',
+  }) async {
+    final nameController = TextEditingController(text: prefilledName);
     final gramsController = TextEditingController(text: '5');
     final kcalController = TextEditingController(text: '0');
     final proteinController = TextEditingController(text: '0');
@@ -228,14 +611,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
       context: context,
       builder: (context) {
         return AlertDialog(
-          title: const Text('Product Not in Database'),
+          title: const Text('Enter Edible Product Macros'),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Barcode $barcode is not indexed in Open Food Facts yet. Enter the label details per serving:',
+                  'Verified edible item (Barcode: $barcode). Enter the nutrition label details per serving:',
                   style: const TextStyle(fontSize: 13),
                 ),
                 const SizedBox(height: 12),
@@ -324,10 +707,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
             FilledButton(
               onPressed: () {
                 final name = nameController.text.trim();
-                final grams = double.tryParse(gramsController.text.trim()) ?? 5.0;
-                final kcal = double.tryParse(kcalController.text.trim()) ?? 0.0;
-                final pro = double.tryParse(proteinController.text.trim()) ?? 0.0;
-                final carbs = double.tryParse(carbsController.text.trim()) ?? 0.0;
+                final grams =
+                    double.tryParse(gramsController.text.trim()) ?? 5.0;
+                final kcal =
+                    double.tryParse(kcalController.text.trim()) ?? 0.0;
+                final pro =
+                    double.tryParse(proteinController.text.trim()) ?? 0.0;
+                final carbs =
+                    double.tryParse(carbsController.text.trim()) ?? 0.0;
                 final fat = double.tryParse(fatController.text.trim()) ?? 0.0;
 
                 Navigator.of(context).pop(
@@ -546,7 +933,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   children: [
                     Expanded(
                       child: FilledButton.icon(
-                        onPressed: _startFoodPhotoFlow,
+                        onPressed: () => _startFoodPhotoFlow(),
                         icon: const Icon(Icons.camera_alt),
                         label: const Text('Scan Food Photo'),
                         style: FilledButton.styleFrom(
@@ -567,7 +954,46 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 20),
+                const SizedBox(height: 12),
+                InkWell(
+                  onTap: _startBarcodeFlow,
+                  borderRadius: BorderRadius.circular(12),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context)
+                          .colorScheme
+                          .secondaryContainer
+                          .withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: Theme.of(context)
+                            .colorScheme
+                            .outlineVariant,
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.qr_code_scanner,
+                          size: 20,
+                          color: Theme.of(context).colorScheme.primary,
+                        ),
+                        const SizedBox(width: 10),
+                        const Expanded(
+                          child: Text(
+                            'Tip: Use Scan Barcode for packaged foods (chocolates, bars, snacks) for exact net weight & label macros—photo scan estimates portion size visually.',
+                            style: TextStyle(fontSize: 12.5, height: 1.3),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 18),
                 const Text(
                   'Logged Entries',
                   style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
