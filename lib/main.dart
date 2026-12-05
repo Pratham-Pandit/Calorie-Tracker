@@ -1,17 +1,21 @@
+import 'dart:math';
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'models/meal_entry.dart';
 import 'screens/barcode_scanner_screen.dart';
 import 'services/gemini_vision_service.dart';
+import 'services/meal_coach_service.dart';
+import 'services/notification_service.dart';
 import 'services/nutrition_api_service.dart';
 import 'services/storage_service.dart';
 import 'services/user_profile_service.dart';
 import 'widgets/food_search_presets_sheet.dart';
 import 'widgets/maintenance_calculator_sheet.dart';
 import 'widgets/scan_result_sheet.dart';
+import 'widgets/veg_nonveg_indicator.dart';
 import 'widgets/weekly_trend_chart.dart';
 
 Future<void> main() async {
@@ -21,6 +25,7 @@ Future<void> main() async {
   } catch (e) {
     debugPrint('Failed to load .env: $e');
   }
+  await NotificationService().init();
   runApp(const CalorieTrackerApp());
 }
 
@@ -50,7 +55,8 @@ class DashboardScreen extends StatefulWidget {
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
-class _DashboardScreenState extends State<DashboardScreen> {
+class _DashboardScreenState extends State<DashboardScreen>
+    with WidgetsBindingObserver {
   static const String _plateTypePrefKey = 'selected_plate_type_v1';
   static const String _pendingLabelModeKey = 'pending_label_scan_mode_v1';
   static const String _pendingLabelNameKey = 'pending_label_product_name_v1';
@@ -59,21 +65,42 @@ class _DashboardScreenState extends State<DashboardScreen> {
   final NutritionApiService _nutritionService = NutritionApiService();
   final GeminiVisionService _geminiService = GeminiVisionService();
   final UserProfileService _profileService = UserProfileService();
+  final NotificationService _notificationService = NotificationService();
+  final MealCoachService _coachService = MealCoachService();
   final ImagePicker _imagePicker = ImagePicker();
 
   List<MealEntry> _allMeals = [];
   TimeFilter _selectedFilter = TimeFilter.day;
   PlateType _selectedPlateType = PlateType.mix;
   UserNutritionTargets _targets = UserNutritionTargets.defaults();
+  PostMealFeedback? _latestFeedback;
+  int _motivationSeed = Random().nextInt(100000);
   bool _isLoading = false;
   String _loadingMessage = '';
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadMeals();
     _loadSavedTargets();
     _initPlatePreferenceAndRecover();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      setState(() {
+        _motivationSeed = Random().nextInt(100000);
+      });
+      _loadMeals();
+    }
   }
 
   Future<void> _loadSavedTargets() async {
@@ -155,6 +182,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  List<MealEntry> get _todayMeals =>
+      _storageService.filterByDay(_allMeals, DateTime.now());
+
   List<MealEntry> get _filteredMeals {
     final now = DateTime.now();
     switch (_selectedFilter) {
@@ -186,6 +216,37 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
+    );
+  }
+
+  /// Centralized meal logging pipeline: saves entries, refreshes totals,
+  /// generates on-screen habit compliment or limit warning, and fires
+  /// 50% / 75% / >100% system notifications.
+  Future<void> _recordLoggedEntries(List<MealEntry> entries) async {
+    if (entries.isEmpty) return;
+
+    for (final entry in entries) {
+      await _storageService.addMeal(entry);
+    }
+    await _loadMeals();
+
+    final todaySummary = MacroSummary.fromEntries(_todayMeals);
+    final feedback = _coachService.buildPostMealFeedback(
+      justAddedItems: entries,
+      todaySummary: todaySummary,
+      targets: _targets,
+    );
+
+    if (mounted) {
+      setState(() {
+        _latestFeedback = feedback;
+        _selectedFilter = TimeFilter.day;
+      });
+    }
+
+    await _notificationService.evaluateAndNotify(
+      todaySummary: todaySummary,
+      targets: _targets,
     );
   }
 
@@ -224,9 +285,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
 
     if (selectedEntry != null && mounted) {
-      await _storageService.addMeal(selectedEntry);
-      await _loadMeals();
-      _showMessage('Logged ${selectedEntry.name}');
+      await _recordLoggedEntries([selectedEntry]);
     }
   }
 
@@ -414,7 +473,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       setState(() {
         _isLoading = true;
         _loadingMessage =
-            'Analyzing ${_selectedPlateType.displayLabel} meal / label...';
+            'Analyzing ${_selectedPlateType.displayLabel} meal & estimating portions...';
       });
 
       final bytes = await pickedFile.readAsBytes();
@@ -456,22 +515,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
     try {
       setState(() {
         _isLoading = true;
-        _loadingMessage = 'Looking up barcode $barcode & verifying product...';
+        _loadingMessage =
+            'Checking barcode $barcode across nutrition & Google registries...';
       });
 
       final outcome =
           await _nutritionService.lookupBarcodeWithEdibilityCheck(barcode);
 
       if (!mounted) return;
-      setState(() => _isLoading = false);
 
       if (outcome.type == BarcodeOutcomeType.foundEdible &&
           outcome.mealEntry != null) {
+        setState(() => _isLoading = false);
         await _confirmAndSaveItems([outcome.mealEntry!]);
         return;
       }
 
       if (outcome.type == BarcodeOutcomeType.notEdible) {
+        setState(() => _isLoading = false);
         await _showNotEdibleDialog(
           barcode: barcode,
           productName: outcome.detectedName ?? 'Scanned Item',
@@ -480,6 +541,35 @@ class _DashboardScreenState extends State<DashboardScreen> {
         );
         return;
       }
+
+      // Stage 5: Google Search grounding for unindexed regional/Indian barcodes
+      try {
+        final googleBarcodeEntry =
+            await _geminiService.lookupBarcodeWithGoogleSearch(
+          barcode: barcode,
+          knownProductName: outcome.detectedName,
+        );
+        if (!mounted) return;
+        if (googleBarcodeEntry != null) {
+          setState(() => _isLoading = false);
+          await _confirmAndSaveItems([googleBarcodeEntry]);
+          return;
+        }
+      } on NonEdibleBarcodeException catch (nonEdible) {
+        if (!mounted) return;
+        setState(() => _isLoading = false);
+        await _showNotEdibleDialog(
+          barcode: barcode,
+          productName: nonEdible.productName,
+          reason: nonEdible.reason,
+        );
+        return;
+      } catch (_) {
+        // Fall through to manual / label scan fallback
+      }
+
+      if (!mounted) return;
+      setState(() => _isLoading = false);
 
       if (outcome.detectedName != null && outcome.detectedName!.isNotEmpty) {
         final customEntry = await _promptCustomProductForBarcode(
@@ -557,7 +647,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Barcode $barcode was not found in online databases. Scan its Nutrition Facts label directly or enter the product name to verify:',
+                  'Barcode $barcode was not found in online registries. Scan its Nutrition Facts label directly or enter the product name to verify:',
                   style: const TextStyle(fontSize: 13),
                 ),
                 const SizedBox(height: 12),
@@ -565,7 +655,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   controller: nameController,
                   textCapitalization: TextCapitalization.words,
                   decoration: const InputDecoration(
-                    labelText: 'Product Name (e.g., Ice Cream, Creatine)',
+                    labelText: 'Product Name (e.g., Yoga Bar Oats, Creatine)',
                     border: OutlineInputBorder(),
                     isDense: true,
                   ),
@@ -611,15 +701,29 @@ class _DashboardScreenState extends State<DashboardScreen> {
     try {
       setState(() {
         _isLoading = true;
-        _loadingMessage = 'Verifying if "$actionOrName" is edible...';
+        _loadingMessage = 'Verifying "$actionOrName" via Google Search...';
       });
 
-      final verdict = await _geminiService.classifyProductEdibility(
-        productName: actionOrName,
+      final googleEntry = await _geminiService.lookupGoogleFoodNutrition(
+        actionOrName,
+        weightGrams: 100.0,
       );
 
       if (!mounted) return;
       setState(() => _isLoading = false);
+
+      if (googleEntry != null) {
+        await _confirmAndSaveItems([
+          googleEntry.copyWith(
+            dataSource: 'Google Barcode Lookup ($barcode)',
+          ),
+        ]);
+        return;
+      }
+
+      final verdict = await _geminiService.classifyProductEdibility(
+        productName: actionOrName,
+      );
 
       if (!verdict.isEdible) {
         await _showNotEdibleDialog(
@@ -649,139 +753,153 @@ class _DashboardScreenState extends State<DashboardScreen> {
     String prefilledName = '',
   }) async {
     final nameController = TextEditingController(text: prefilledName);
-    final gramsController = TextEditingController(text: '5');
+    final gramsController = TextEditingController(text: '30');
     final kcalController = TextEditingController(text: '0');
     final proteinController = TextEditingController(text: '0');
     final carbsController = TextEditingController(text: '0');
     final fatController = TextEditingController(text: '0');
+    bool isVeg = true;
 
     final MealEntry? entry = await showDialog<MealEntry>(
       context: context,
       builder: (context) {
-        return AlertDialog(
-          title: const Text('Enter Edible Product Macros'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'Verified edible item (Barcode: $barcode). Enter the nutrition label details per serving:',
-                  style: const TextStyle(fontSize: 13),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: nameController,
-                  decoration: const InputDecoration(
-                    labelText: 'Product Name',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: gramsController,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Serving Weight (g)',
-                    border: OutlineInputBorder(),
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Row(
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              title: const Text('Enter Edible Product Macros'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
-                      child: TextField(
-                        controller: kcalController,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Calories',
-                          border: OutlineInputBorder(),
-                          isDense: true,
-                        ),
+                    Text(
+                      'Verified edible item (Barcode: $barcode). Enter nutrition label details per serving:',
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                    const SizedBox(height: 10),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(isVeg ? 'Vegetarian (Green)' : 'Non-Veg (Red)'),
+                      secondary: VegNonVegIndicator(isVeg: isVeg),
+                      value: isVeg,
+                      onChanged: (val) => setDialogState(() => isVeg = val),
+                    ),
+                    TextField(
+                      controller: nameController,
+                      decoration: const InputDecoration(
+                        labelText: 'Product Name',
+                        border: OutlineInputBorder(),
+                        isDense: true,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: proteinController,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Protein (g)',
-                          border: OutlineInputBorder(),
-                          isDense: true,
-                        ),
+                    const SizedBox(height: 8),
+                    TextField(
+                      controller: gramsController,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                        labelText: 'Serving Weight (g)',
+                        border: OutlineInputBorder(),
+                        isDense: true,
                       ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: kcalController,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Calories',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: proteinController,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Protein (g)',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: carbsController,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Carbs (g)',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: TextField(
+                            controller: fatController,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(
+                              labelText: 'Fat (g)',
+                              border: OutlineInputBorder(),
+                              isDense: true,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: carbsController,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Carbs (g)',
-                          border: OutlineInputBorder(),
-                          isDense: true,
-                        ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: () {
+                    final name = nameController.text.trim();
+                    final grams =
+                        double.tryParse(gramsController.text.trim()) ?? 30.0;
+                    final kcal =
+                        double.tryParse(kcalController.text.trim()) ?? 0.0;
+                    final pro =
+                        double.tryParse(proteinController.text.trim()) ?? 0.0;
+                    final carbs =
+                        double.tryParse(carbsController.text.trim()) ?? 0.0;
+                    final fat =
+                        double.tryParse(fatController.text.trim()) ?? 0.0;
+
+                    Navigator.of(context).pop(
+                      MealEntry(
+                        id: DateTime.now().microsecondsSinceEpoch.toString(),
+                        name: name.isEmpty ? 'Packaged Food ($barcode)' : name,
+                        dataSource: 'Nutrition Label Entry (Barcode: $barcode)',
+                        weightGrams: grams,
+                        calories: kcal,
+                        protein: pro,
+                        carbs: carbs,
+                        fat: fat,
+                        timestamp: DateTime.now(),
+                        isVeg: isVeg,
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: fatController,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Fat (g)',
-                          border: OutlineInputBorder(),
-                          isDense: true,
-                        ),
-                      ),
-                    ),
-                  ],
+                    );
+                  },
+                  child: const Text('Continue'),
                 ),
               ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final name = nameController.text.trim();
-                final grams =
-                    double.tryParse(gramsController.text.trim()) ?? 5.0;
-                final kcal =
-                    double.tryParse(kcalController.text.trim()) ?? 0.0;
-                final pro =
-                    double.tryParse(proteinController.text.trim()) ?? 0.0;
-                final carbs =
-                    double.tryParse(carbsController.text.trim()) ?? 0.0;
-                final fat = double.tryParse(fatController.text.trim()) ?? 0.0;
-
-                Navigator.of(context).pop(
-                  MealEntry(
-                    id: DateTime.now().microsecondsSinceEpoch.toString(),
-                    name: name.isEmpty ? 'Supplement ($barcode)' : name,
-                    dataSource: 'Nutrition Label Entry (Barcode: $barcode)',
-                    weightGrams: grams,
-                    calories: kcal,
-                    protein: pro,
-                    carbs: carbs,
-                    fat: fat,
-                    timestamp: DateTime.now(),
-                  ),
-                );
-              },
-              child: const Text('Continue'),
-            ),
-          ],
+            );
+          },
         );
       },
     );
@@ -796,18 +914,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Future<void> _confirmAndSaveItems(List<MealEntry> items) async {
-    final bool? shouldLog = await showModalBottomSheet<bool>(
+    final List<MealEntry>? confirmedItems =
+        await showModalBottomSheet<List<MealEntry>>(
       context: context,
       isScrollControlled: true,
       builder: (_) => ScanResultSheet(detectedItems: items),
     );
 
-    if (shouldLog == true) {
-      for (final item in items) {
-        await _storageService.addMeal(item);
-      }
-      await _loadMeals();
-      _showMessage('Added ${items.length} item(s) to today\'s log.');
+    if (confirmedItems != null && confirmedItems.isNotEmpty) {
+      await _recordLoggedEntries(confirmedItems);
     }
   }
 
@@ -831,8 +946,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget build(BuildContext context) {
     final meals = _filteredMeals;
     final summary = MacroSummary.fromEntries(meals);
+    final todaySummary = MacroSummary.fromEntries(_todayMeals);
     final dailyGoal = _targets.targetCalories;
     final progress = (summary.calories / dailyGoal).clamp(0.0, 1.0);
+
+    final coachAdvice = _coachService.buildTimedCoachAdvice(
+      todaySummary: todaySummary,
+      targets: _targets,
+      strictVegOnly: _selectedPlateType == PlateType.veg,
+      variationSeed: _motivationSeed,
+    );
 
     return Stack(
       children: [
@@ -919,6 +1042,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             value: progress,
                             minHeight: 8,
                             borderRadius: BorderRadius.circular(6),
+                            color: summary.calories > dailyGoal
+                                ? Colors.redAccent
+                                : null,
                           ),
                         ],
                         const SizedBox(height: 16),
@@ -955,6 +1081,72 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                   ),
                 ),
+
+                // On-Screen Post-Meal Compliment or Limit Exceeded Display Card
+                if (_latestFeedback != null &&
+                    _selectedFilter == TimeFilter.day) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      color: _latestFeedback!.hasExceededLimits
+                          ? Colors.red.withValues(alpha: 0.1)
+                          : Colors.teal.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: _latestFeedback!.hasExceededLimits
+                            ? Colors.redAccent
+                            : Colors.teal,
+                      ),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          _latestFeedback!.hasExceededLimits
+                              ? Icons.warning_amber_rounded
+                              : Icons.verified_rounded,
+                          color: _latestFeedback!.hasExceededLimits
+                              ? Colors.redAccent
+                              : Colors.teal,
+                          size: 24,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _latestFeedback!.title,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 14,
+                                  color: _latestFeedback!.hasExceededLimits
+                                      ? Colors.red.shade800
+                                      : Colors.teal.shade900,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                _latestFeedback!.message,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  height: 1.35,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () =>
+                              setState(() => _latestFeedback = null),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+
                 if (_selectedFilter == TimeFilter.week)
                   WeeklyTrendChart(
                     allMeals: _allMeals,
@@ -997,43 +1189,83 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                   ],
                 ),
-                const SizedBox(height: 12),
-                InkWell(
-                  onTap: _startBarcodeFlow,
-                  borderRadius: BorderRadius.circular(12),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: Theme.of(context)
-                          .colorScheme
-                          .secondaryContainer
-                          .withValues(alpha: 0.55),
+
+                // Polite Time-of-Day & Macro-Aware Food Suggestion Card
+                if (_selectedFilter == TimeFilter.day) ...[
+                  const SizedBox(height: 14),
+                  Card(
+                    elevation: 0,
+                    color: Theme.of(context)
+                        .colorScheme
+                        .secondaryContainer
+                        .withValues(alpha: 0.45),
+                    shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
+                      side: BorderSide(
                         color: Theme.of(context).colorScheme.outlineVariant,
                       ),
                     ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.qr_code_scanner,
-                          size: 20,
-                          color: Theme.of(context).colorScheme.primary,
-                        ),
-                        const SizedBox(width: 10),
-                        const Expanded(
-                          child: Text(
-                            'Tip: Use Barcode for packaged foods for exact net weight & label macros—use Search to 1-tap log saved favorites.',
-                            style: TextStyle(fontSize: 12.5, height: 1.3),
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.auto_awesome,
+                                size: 18,
+                                color: Theme.of(context).colorScheme.primary,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                'Smart Meal Coach • ${coachAdvice.mealPeriodTitle}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                      ],
+                          const SizedBox(height: 6),
+                          Text(
+                            coachAdvice.motivationalMessage,
+                            style: const TextStyle(
+                              fontSize: 12.5,
+                              height: 1.35,
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: coachAdvice.suggestedItems.map((item) {
+                              return ActionChip(
+                                avatar: VegNonVegIndicator(
+                                  isVeg: item.isVeg,
+                                  size: 14,
+                                ),
+                                label: Text(
+                                  '+ ${item.name} (${item.calories.toStringAsFixed(0)} kcal)',
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                onPressed: () => _recordLoggedEntries([
+                                  item.copyWith(
+                                    id: DateTime.now()
+                                        .microsecondsSinceEpoch
+                                        .toString(),
+                                    timestamp: DateTime.now(),
+                                  ),
+                                ]),
+                              );
+                            }).toList(),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                ),
+                ],
+
                 const SizedBox(height: 18),
                 const Text(
                   'Logged Entries',
@@ -1055,8 +1287,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     (meal) => Card(
                       margin: const EdgeInsets.only(bottom: 10),
                       child: ListTile(
+                        leading: VegNonVegIndicator(isVeg: meal.isVeg),
                         title: Text(
-                          '${meal.name} (${meal.weightGrams.toStringAsFixed(0)}g)',
+                          '${meal.name} (${meal.quantityDisplay})',
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                         subtitle: Column(
@@ -1142,6 +1375,8 @@ class _MacroBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final exceeded = targetGrams != null && grams > targetGrams!;
+    final displayColor = exceeded ? Colors.redAccent : color;
     final valueText = targetGrams != null
         ? '${grams.toStringAsFixed(0)}/${targetGrams!.toStringAsFixed(0)}g'
         : '${grams.toStringAsFixed(1)}g';
@@ -1149,7 +1384,7 @@ class _MacroBadge extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
+        color: displayColor.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(10),
       ),
       child: Column(
@@ -1159,7 +1394,7 @@ class _MacroBadge extends StatelessWidget {
             style: TextStyle(
               fontWeight: FontWeight.bold,
               fontSize: 15,
-              color: color,
+              color: displayColor,
             ),
           ),
           const SizedBox(height: 2),

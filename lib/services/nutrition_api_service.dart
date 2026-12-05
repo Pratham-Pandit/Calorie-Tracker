@@ -3,12 +3,11 @@ import 'dart:convert';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 import '../models/meal_entry.dart';
-import 'gemini_vision_service.dart';
 
 enum BarcodeOutcomeType {
   foundEdible,
   notEdible,
-  unknownProduct,
+  notFound,
 }
 
 class BarcodeLookupOutcome {
@@ -26,325 +25,418 @@ class BarcodeLookupOutcome {
 }
 
 class NutritionApiService {
-  /// Looks up a barcode in Open Food Facts first. If missing, checks
-  /// Open Products Facts, Open Beauty Facts, and UPCitemdb to detect
-  /// non-edible items (like AAA batteries) before allowing manual macro entry.
-  Future<BarcodeLookupOutcome> lookupBarcodeWithEdibilityCheck(
-    String barcode, {
-    double? customGrams,
-  }) async {
-    final cleanBarcode = barcode.trim();
-    if (cleanBarcode.isEmpty) {
-      return const BarcodeLookupOutcome(type: BarcodeOutcomeType.unknownProduct);
-    }
+  static const Duration _timeout = Duration(seconds: 12);
 
-    final foodEntry =
-        await lookupBarcode(cleanBarcode, customGrams: customGrams);
-    if (foodEntry != null) {
-      return BarcodeLookupOutcome(
-        type: BarcodeOutcomeType.foundEdible,
-        mealEntry: foodEntry,
-        detectedName: foodEntry.name,
-      );
-    }
-
-    // Check general & non-food barcode catalogs in parallel
-    final externalMatches = await Future.wait([
-      _lookupOpenFactsDomain(
-        'world.openproductsfacts.org',
-        cleanBarcode,
-        defaultCategory: 'Household / General Product',
-      ),
-      _lookupOpenFactsDomain(
-        'world.openbeautyfacts.org',
-        cleanBarcode,
-        defaultCategory: 'Cosmetics / Personal Care',
-      ),
-      _lookupUpcItemDb(cleanBarcode),
-    ]);
-
-    _ExternalProductInfo? matchedProduct;
-    for (final item in externalMatches) {
-      if (item != null && item.title.isNotEmpty) {
-        matchedProduct = item;
-        break;
-      }
-    }
-
-    if (matchedProduct != null) {
-      final verdict = await GeminiVisionService().classifyProductEdibility(
-        productName: matchedProduct.title,
-        category: matchedProduct.category,
-      );
-
-      if (!verdict.isEdible) {
-        return BarcodeLookupOutcome(
-          type: BarcodeOutcomeType.notEdible,
-          detectedName: verdict.normalizedName,
-          reason: verdict.reason,
-        );
-      }
-
-      return BarcodeLookupOutcome(
-        type: BarcodeOutcomeType.unknownProduct,
-        detectedName: verdict.normalizedName,
-        reason: verdict.reason,
-      );
-    }
-
-    return const BarcodeLookupOutcome(type: BarcodeOutcomeType.unknownProduct);
+  String get _usdaApiKey {
+    final key = dotenv.env['USDA_API_KEY']?.trim() ?? '';
+    return key.isEmpty ? 'DEMO_KEY' : key;
   }
 
-  /// Fetches verified label macros from Open Food Facts using a product barcode.
-  Future<MealEntry?> lookupBarcode(String barcode, {double? customGrams}) async {
-    final cleanBarcode = barcode.trim();
-    if (cleanBarcode.isEmpty) return null;
+  static const List<String> _nonFoodKeywords = [
+    'battery',
+    'alkaline',
+    'lithium',
+    'duracell',
+    'eveready',
+    'energizer',
+    'shampoo',
+    'conditioner',
+    'soap',
+    'body wash',
+    'face wash',
+    'lotion',
+    'moisturizer',
+    'sunscreen',
+    'toothpaste',
+    'toothbrush',
+    'deodorant',
+    'perfume',
+    'detergent',
+    'cleaner',
+    'bleach',
+    'sanitizer',
+    'notebook',
+    'pen',
+    'pencil',
+    'charger',
+    'cable',
+    'headphone',
+    'earphone',
+    'mouse',
+    'keyboard',
+    'toy',
+    'cosmetic',
+    'lipstick',
+  ];
 
-    final uri = Uri.parse(
-      'https://world.openfoodfacts.org/api/v2/product/$cleanBarcode.json',
-    );
+  bool _matchesNonFoodKeyword(String text) {
+    final lower = text.toLowerCase();
+    for (final kw in _nonFoodKeywords) {
+      if (RegExp('\\b${RegExp.escape(kw)}\\b').hasMatch(lower)) {
+        return true;
+      }
+    }
+    return false;
+  }
 
-    final response = await http.get(
-      uri,
-      headers: {
-        'User-Agent': 'CalorieTrackerApp/1.0 (com.example.calorie_tracker)',
-      },
-    );
+  double _readNum(Map<String, dynamic> map, String key) {
+    final val = map[key];
+    if (val is num) return val.toDouble();
+    if (val is String) return double.tryParse(val) ?? 0.0;
+    return 0.0;
+  }
 
-    if (response.statusCode == 404) {
+  bool _inferVegFromTags(Map<String, dynamic> product) {
+    final analysisTags = (product['ingredients_analysis_tags'] as List<dynamic>?)
+            ?.map((e) => e.toString().toLowerCase())
+            .toList() ??
+        [];
+    if (analysisTags.contains('en:non-vegetarian')) return false;
+    if (analysisTags.contains('en:vegetarian') ||
+        analysisTags.contains('en:vegan')) {
+      return true;
+    }
+
+    final nameAndCats =
+        '${product['product_name'] ?? ''} ${product['categories'] ?? ''}'
+            .toLowerCase();
+    const nonVegWords = ['chicken', 'mutton', 'fish', 'prawn', 'egg', 'meat'];
+    return !nonVegWords.any((w) => nameAndCats.contains(w));
+  }
+
+  double _extractServingGrams(Map<String, dynamic> product) {
+    final servingQty = _readNum(product, 'serving_quantity');
+    if (servingQty > 0 && servingQty <= 1000) return servingQty;
+
+    final servingStr = (product['serving_size'] ?? '').toString();
+    final match = RegExp(r'(\d+(?:\.\d+)?)\s*(?:g|ml)', caseSensitive: false)
+        .firstMatch(servingStr);
+    if (match != null) {
+      final parsed = double.tryParse(match.group(1) ?? '');
+      if (parsed != null && parsed > 0 && parsed <= 1000) return parsed;
+    }
+    return 100.0;
+  }
+
+  MealEntry? _parseOffProduct(
+    Map<String, dynamic> product,
+    String sourceLabel,
+  ) {
+    final nutriments = product['nutriments'] as Map<String, dynamic>?;
+    if (nutriments == null) return null;
+
+    double kcal100 = _readNum(nutriments, 'energy-kcal_100g');
+    if (kcal100 == 0) {
+      kcal100 = _readNum(nutriments, 'energy-kcal');
+    }
+    if (kcal100 == 0) {
+      final kj100 = _readNum(nutriments, 'energy-kj_100g') > 0
+          ? _readNum(nutriments, 'energy-kj_100g')
+          : _readNum(nutriments, 'energy_100g');
+      if (kj100 > 0) {
+        kcal100 = kj100 / 4.184;
+      }
+    }
+
+    final protein100 = _readNum(nutriments, 'proteins_100g');
+    final carbs100 = _readNum(nutriments, 'carbohydrates_100g');
+    final fat100 = _readNum(nutriments, 'fat_100g');
+
+    if (kcal100 == 0 && protein100 == 0 && carbs100 == 0 && fat100 == 0) {
       return null;
     }
 
-    if (response.statusCode != 200) {
-      throw Exception('Open Food Facts request failed (${response.statusCode})');
-    }
-
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-    if (data['status'] != 1 || data['product'] == null) {
-      return null;
-    }
-
-    final product = data['product'] as Map<String, dynamic>;
-    final rawNutriments = product['nutriments'];
-    final Map<String, dynamic> nutriments =
-        rawNutriments is Map<String, dynamic> ? rawNutriments : {};
-
-    final productName = (product['product_name'] ??
-            product['product_name_en'] ??
-            'Packaged Product ($cleanBarcode)')
+    final servingGrams = _extractServingGrams(product);
+    final factor = servingGrams / 100.0;
+    final name = (product['product_name'] ??
+            product['generic_name'] ??
+            'Packaged Food')
         .toString()
         .trim();
 
-    double weightGrams = customGrams ?? 100.0;
-    if (customGrams == null) {
-      final rawServing = product['serving_quantity'];
-      if (rawServing is num && rawServing > 0) {
-        weightGrams = rawServing.toDouble();
-      } else if (rawServing is String) {
-        final parsed = double.tryParse(rawServing);
-        if (parsed != null && parsed > 0) weightGrams = parsed;
+    return MealEntry(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      name: name.isEmpty ? 'Packaged Food' : name,
+      dataSource: sourceLabel,
+      weightGrams: servingGrams,
+      calories: kcal100 * factor,
+      protein: protein100 * factor,
+      carbs: carbs100 * factor,
+      fat: fat100 * factor,
+      timestamp: DateTime.now(),
+      isVeg: _inferVegFromTags(product),
+    );
+  }
+
+  Future<MealEntry?> _searchOpenFoodFactsByName(String productName) async {
+    final clean = productName.trim();
+    if (clean.isEmpty) return null;
+
+    final uri = Uri.https(
+      'world.openfoodfacts.org',
+      '/cgi/search.pl',
+      {
+        'search_terms': clean,
+        'search_simple': '1',
+        'action': 'process',
+        'json': '1',
+        'page_size': '3',
+      },
+    );
+
+    try {
+      final response = await http.get(
+        uri,
+        headers: {'User-Agent': 'CalorieTrackerApp/1.0 (Flutter)'},
+      ).timeout(_timeout);
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body) as Map<String, dynamic>;
+        final products = (data['products'] as List<dynamic>?) ?? [];
+        for (final p in products) {
+          final parsed = _parseOffProduct(
+            p as Map<String, dynamic>,
+            'Open Food Facts (Matched)',
+          );
+          if (parsed != null) return parsed;
+        }
+      }
+    } catch (_) {
+      // Continue to next fallback stage
+    }
+    return null;
+  }
+
+  /// Stages 1–4 Barcode Lookup:
+  /// 1. Open Food Facts India + Global (with kJ->kcal & serving size extraction)
+  /// 2. Non-food database check (Open Beauty Facts / Open Products Facts)
+  /// 3. UPCitemdb product lookup
+  /// 4. Open Food Facts name search fallback
+  Future<BarcodeLookupOutcome> lookupBarcodeWithEdibilityCheck(
+    String barcode,
+  ) async {
+    final cleanBarcode = barcode.trim();
+    if (cleanBarcode.isEmpty) {
+      throw Exception('Scanned barcode was empty.');
+    }
+
+    String? discoveredProductName;
+
+    // Stage 1: Open Food Facts India & Global
+    for (final host in ['in.openfoodfacts.org', 'world.openfoodfacts.org']) {
+      final offUri = Uri.parse('https://$host/api/v2/product/$cleanBarcode.json');
+      try {
+        final response = await http.get(
+          offUri,
+          headers: {'User-Agent': 'CalorieTrackerApp/1.0 (Flutter)'},
+        ).timeout(_timeout);
+
+        if (response.statusCode == 200) {
+          final data = jsonDecode(response.body) as Map<String, dynamic>;
+          if (data['status'] == 1 && data['product'] != null) {
+            final product = data['product'] as Map<String, dynamic>;
+            final name = (product['product_name'] ??
+                    product['generic_name'] ??
+                    '')
+                .toString()
+                .trim();
+            final categories = (product['categories'] ?? '').toString();
+
+            if (_matchesNonFoodKeyword('$name $categories')) {
+              return BarcodeLookupOutcome(
+                type: BarcodeOutcomeType.notEdible,
+                detectedName: name.isEmpty ? 'Non-Food Item' : name,
+                reason:
+                    'Identified as a non-food item ($categories). Macro logging is disabled.',
+              );
+            }
+
+            if (name.isNotEmpty) {
+              discoveredProductName = name;
+            }
+
+            final parsedEntry = _parseOffProduct(product, 'Open Food Facts');
+            if (parsedEntry != null) {
+              return BarcodeLookupOutcome(
+                type: BarcodeOutcomeType.foundEdible,
+                mealEntry: parsedEntry,
+              );
+            }
+          }
+        }
+      } catch (_) {
+        // Try next source
       }
     }
 
-    final kcalPer100g = _readNum(nutriments, ['energy-kcal_100g', 'energy-kcal']);
-    final proteinPer100g = _readNum(nutriments, ['proteins_100g', 'proteins']);
-    final carbsPer100g =
-        _readNum(nutriments, ['carbohydrates_100g', 'carbohydrates']);
-    final fatPer100g = _readNum(nutriments, ['fat_100g', 'fat']);
+    // Stage 2: Non-food registries (Open Beauty Facts / Open Products Facts)
+    for (final domain in [
+      'world.openbeautyfacts.org',
+      'world.openproductsfacts.org',
+    ]) {
+      final nonFoodUri =
+          Uri.parse('https://$domain/api/v2/product/$cleanBarcode.json');
+      try {
+        final response = await http.get(
+          nonFoodUri,
+          headers: {'User-Agent': 'CalorieTrackerApp/1.0 (Flutter)'},
+        ).timeout(const Duration(seconds: 7));
 
-    final hasPer100g = kcalPer100g > 0 ||
-        proteinPer100g > 0 ||
-        carbsPer100g > 0 ||
-        fatPer100g > 0;
-
-    double calories;
-    double protein;
-    double carbs;
-    double fat;
-
-    if (hasPer100g) {
-      final factor = weightGrams / 100.0;
-      calories = kcalPer100g * factor;
-      protein = proteinPer100g * factor;
-      carbs = carbsPer100g * factor;
-      fat = fatPer100g * factor;
-    } else {
-      calories = _readNum(nutriments, ['energy-kcal_serving']);
-      protein = _readNum(nutriments, ['proteins_serving']);
-      carbs = _readNum(nutriments, ['carbohydrates_serving']);
-      fat = _readNum(nutriments, ['fat_serving']);
+        if (response.statusCode == 200) {
+          final data = jsonDecode(response.body) as Map<String, dynamic>;
+          if (data['status'] == 1 && data['product'] != null) {
+            final product = data['product'] as Map<String, dynamic>;
+            final name = (product['product_name'] ?? 'Non-Food Product')
+                .toString()
+                .trim();
+            return BarcodeLookupOutcome(
+              type: BarcodeOutcomeType.notEdible,
+              detectedName: name.isEmpty ? 'Non-Food Product' : name,
+              reason:
+                  'Listed in a non-food product registry. Macro tracking is only allowed for edible items.',
+            );
+          }
+        }
+      } catch (_) {
+        // Ignore and continue
+      }
     }
 
-    return MealEntry(
-      id: DateTime.now().microsecondsSinceEpoch.toString(),
-      name: productName.isEmpty ? 'Packaged Product ($cleanBarcode)' : productName,
-      dataSource: 'Open Food Facts (Barcode: $cleanBarcode)',
-      weightGrams: weightGrams,
-      calories: calories,
-      protein: protein,
-      carbs: carbs,
-      fat: fat,
-      timestamp: DateTime.now(),
+    // Stage 3: UPCitemdb trial lookup
+    try {
+      final upcUri = Uri.parse(
+        'https://api.upcitemdb.com/prod/trial/lookup?upc=$cleanBarcode',
+      );
+      final upcRes = await http.get(upcUri).timeout(const Duration(seconds: 8));
+      if (upcRes.statusCode == 200) {
+        final upcJson = jsonDecode(upcRes.body) as Map<String, dynamic>;
+        final items = (upcJson['items'] as List<dynamic>?) ?? [];
+        if (items.isNotEmpty) {
+          final item = items.first as Map<String, dynamic>;
+          final title = (item['title'] ?? '').toString().trim();
+          final category = (item['category'] ?? '').toString().trim();
+          final combined = '$title $category';
+
+          if (_matchesNonFoodKeyword(combined)) {
+            return BarcodeLookupOutcome(
+              type: BarcodeOutcomeType.notEdible,
+              detectedName: title.isEmpty ? 'Non-Food Product' : title,
+              reason:
+                  'Identified as non-edible ($category). Macro logging is disabled.',
+            );
+          }
+
+          if (title.isNotEmpty) {
+            discoveredProductName = title;
+          }
+        }
+      }
+    } catch (_) {
+      // Continue
+    }
+
+    // Stage 4: If product name was discovered, search OFF by product name
+    if (discoveredProductName != null && discoveredProductName.isNotEmpty) {
+      final nameMatch = await _searchOpenFoodFactsByName(discoveredProductName);
+      if (nameMatch != null) {
+        return BarcodeLookupOutcome(
+          type: BarcodeOutcomeType.foundEdible,
+          mealEntry: nameMatch,
+        );
+      }
+    }
+
+    return BarcodeLookupOutcome(
+      type: BarcodeOutcomeType.notFound,
+      detectedName: discoveredProductName,
+      reason: discoveredProductName != null
+          ? 'Found "$discoveredProductName", but exact nutrition facts were not indexed.'
+          : 'Barcode not found in online databases.',
     );
   }
 
-  Future<_ExternalProductInfo?> _lookupOpenFactsDomain(
-    String domain,
-    String barcode, {
-    required String defaultCategory,
-  }) async {
-    try {
-      final uri = Uri.parse('https://$domain/api/v2/product/$barcode.json');
-      final response = await http.get(
-        uri,
-        headers: {
-          'User-Agent': 'CalorieTrackerApp/1.0 (com.example.calorie_tracker)',
-        },
-      ).timeout(const Duration(seconds: 6));
-
-      if (response.statusCode != 200) return null;
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      if (data['status'] != 1 || data['product'] == null) return null;
-
-      final product = data['product'] as Map<String, dynamic>;
-      final title = (product['product_name'] ??
-              product['product_name_en'] ??
-              product['generic_name'] ??
-              '')
-          .toString()
-          .trim();
-      if (title.isEmpty) return null;
-
-      final category =
-          (product['categories'] ?? defaultCategory).toString().trim();
-      return _ExternalProductInfo(title: title, category: category);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<_ExternalProductInfo?> _lookupUpcItemDb(String barcode) async {
-    try {
-      final uri = Uri.parse(
-        'https://api.upcitemdb.com/prod/trial/lookup?upc=$barcode',
-      );
-      final response = await http.get(uri).timeout(const Duration(seconds: 6));
-      if (response.statusCode != 200) return null;
-
-      final data = jsonDecode(response.body) as Map<String, dynamic>;
-      final items = (data['items'] as List<dynamic>?) ?? [];
-      if (items.isEmpty) return null;
-
-      final first = items.first as Map<String, dynamic>;
-      final title = (first['title'] ?? '').toString().trim();
-      if (title.isEmpty) return null;
-
-      final category = (first['category'] ?? '').toString().trim();
-      return _ExternalProductInfo(title: title, category: category);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// Fetches lab-verified per-100g nutrition data from USDA FoodData Central
-  /// and scales it to [weightGrams].
-  Future<MealEntry?> lookupUsdaFood(String foodName, double weightGrams) async {
-    final apiKey = dotenv.env['USDA_API_KEY'] ?? '';
-    if (apiKey.isEmpty) {
-      throw Exception('USDA_API_KEY is missing in .env');
-    }
-
-    final cleanQuery = foodName.trim();
+  Future<MealEntry?> lookupUsdaFood(String query, double weightGrams) async {
+    final cleanQuery = query.trim();
     if (cleanQuery.isEmpty) return null;
 
-    final uri = Uri.parse(
-      'https://api.nal.usda.gov/fdc/v1/foods/search'
-      '?query=${Uri.encodeComponent(cleanQuery)}'
-      '&pageSize=5'
-      '&api_key=$apiKey',
+    final uri = Uri.https(
+      'api.nal.usda.gov',
+      '/fdc/v1/foods/search',
+      {
+        'api_key': _usdaApiKey,
+        'query': cleanQuery,
+        'pageSize': '3',
+        'dataType': 'Foundation,SR Legacy,Survey (FNDDS)',
+      },
     );
 
-    final response = await http.get(uri);
+    final response = await http.get(uri).timeout(_timeout);
     if (response.statusCode != 200) {
-      throw Exception('USDA API request failed (${response.statusCode})');
+      throw Exception('USDA FoodData API error (${response.statusCode}).');
     }
 
     final data = jsonDecode(response.body) as Map<String, dynamic>;
     final foods = (data['foods'] as List<dynamic>?) ?? [];
     if (foods.isEmpty) return null;
 
-    Map<String, dynamic> selectedFood = foods.first as Map<String, dynamic>;
-    for (final item in foods) {
-      final foodMap = item as Map<String, dynamic>;
-      final dataType = (foodMap['dataType'] ?? '').toString();
-      if (dataType == 'Foundation' || dataType == 'SR Legacy') {
-        selectedFood = foodMap;
-        break;
-      }
-    }
+    final bestMatch = foods.first as Map<String, dynamic>;
+    final fdcId = bestMatch['fdcId']?.toString() ?? 'N/A';
+    final description =
+        (bestMatch['description'] ?? cleanQuery).toString().trim();
+    final nutrients = (bestMatch['foodNutrients'] as List<dynamic>?) ?? [];
 
-    final fdcId = selectedFood['fdcId']?.toString() ?? 'N/A';
-    final description = (selectedFood['description'] ?? cleanQuery).toString();
-    final nutrients = (selectedFood['foodNutrients'] as List<dynamic>?) ?? [];
+    double kcal100 = 0;
+    double protein100 = 0;
+    double carbs100 = 0;
+    double fat100 = 0;
 
-    double kcalPer100g = 0;
-    double proteinPer100g = 0;
-    double carbsPer100g = 0;
-    double fatPer100g = 0;
+    for (final n in nutrients) {
+      final map = n as Map<String, dynamic>;
+      final nutrientId = map['nutrientId'];
+      final number = map['nutrientNumber']?.toString() ?? '';
+      final name = (map['nutrientName'] ?? '').toString().toLowerCase();
+      final value = (map['value'] as num?)?.toDouble() ?? 0.0;
 
-    for (final rawNutrient in nutrients) {
-      final n = rawNutrient as Map<String, dynamic>;
-      final id = n['nutrientId'] as int? ?? 0;
-      final name = (n['nutrientName'] ?? '').toString().toLowerCase();
-      final unit = (n['unitName'] ?? '').toString().toUpperCase();
-      final value = (n['value'] as num?)?.toDouble() ?? 0.0;
-
-      if (id == 1008 ||
-          (name.contains('energy') && unit == 'KCAL' && kcalPer100g == 0)) {
-        kcalPer100g = value;
-      } else if (id == 1003) {
-        proteinPer100g = value;
-      } else if (id == 1005) {
-        carbsPer100g = value;
-      } else if (id == 1004) {
-        fatPer100g = value;
+      if (nutrientId == 1008 || number == '208' || name == 'energy') {
+        if ((map['unitName'] ?? '').toString().toUpperCase() == 'KCAL') {
+          kcal100 = value;
+        }
+      } else if (nutrientId == 1003 || number == '203') {
+        protein100 = value;
+      } else if (nutrientId == 1005 || number == '205') {
+        carbs100 = value;
+      } else if (nutrientId == 1004 || number == '204') {
+        fat100 = value;
       }
     }
 
     final factor = weightGrams / 100.0;
+    final lowerDesc = description.toLowerCase();
+    const nonVegWords = [
+      'chicken',
+      'beef',
+      'pork',
+      'fish',
+      'salmon',
+      'tuna',
+      'egg',
+      'turkey',
+      'lamb',
+      'shrimp',
+    ];
+    final isVeg = !nonVegWords.any((w) => lowerDesc.contains(w));
 
     return MealEntry(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       name: description,
-      dataSource: 'USDA FoodData Central (ID: $fdcId)',
+      dataSource: 'USDA FoodData (ID: $fdcId)',
       weightGrams: weightGrams,
-      calories: kcalPer100g * factor,
-      protein: proteinPer100g * factor,
-      carbs: carbsPer100g * factor,
-      fat: fatPer100g * factor,
+      calories: kcal100 * factor,
+      protein: protein100 * factor,
+      carbs: carbs100 * factor,
+      fat: fat100 * factor,
       timestamp: DateTime.now(),
+      isVeg: isVeg,
     );
   }
-
-  double _readNum(Map<String, dynamic> map, List<String> keys) {
-    for (final key in keys) {
-      final val = map[key];
-      if (val is num) return val.toDouble();
-      if (val is String) {
-        final parsed = double.tryParse(val);
-        if (parsed != null) return parsed;
-      }
-    }
-    return 0.0;
-  }
-}
-
-class _ExternalProductInfo {
-  final String title;
-  final String category;
-
-  const _ExternalProductInfo({
-    required this.title,
-    required this.category,
-  });
 }

@@ -1,8 +1,10 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 import '../models/meal_entry.dart';
+import '../services/gemini_vision_service.dart';
 import '../services/ifct_nutrition_service.dart';
 import '../services/nutrition_api_service.dart';
 import '../services/user_profile_service.dart';
+import 'veg_nonveg_indicator.dart';
 
 class FoodSearchPresetsSheet extends StatefulWidget {
   const FoodSearchPresetsSheet({super.key});
@@ -14,15 +16,19 @@ class FoodSearchPresetsSheet extends StatefulWidget {
 class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
   final IfctNutritionService _ifctService = IfctNutritionService();
   final NutritionApiService _nutritionService = NutritionApiService();
+  final GeminiVisionService _geminiService = GeminiVisionService();
   final UserProfileService _profileService = UserProfileService();
 
   final TextEditingController _searchController = TextEditingController();
-  final TextEditingController _gramsController = TextEditingController(text: '100');
+  final TextEditingController _gramsController =
+      TextEditingController(text: '100');
+  final TextEditingController _countController =
+      TextEditingController(text: '2');
 
   List<IfctFoodItem> _ifctResults = [];
   List<MealEntry> _presets = [];
-  MealEntry? _usdaResult;
-  bool _isSearchingUsda = false;
+  MealEntry? _onlineResult;
+  bool _isSearchingOnline = false;
   String? _statusNote;
 
   @override
@@ -36,12 +42,27 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
   void dispose() {
     _searchController.dispose();
     _gramsController.dispose();
+    _countController.dispose();
     super.dispose();
   }
 
   double get _enteredGrams {
     final val = double.tryParse(_gramsController.text.trim()) ?? 100.0;
     return val > 0 ? val : 100.0;
+  }
+
+  double get _enteredCount {
+    final val = double.tryParse(_countController.text.trim()) ?? 1.0;
+    return val > 0 ? val : 1.0;
+  }
+
+  bool get _isCountQuery {
+    if (_ifctResults.isNotEmpty &&
+        _searchController.text.trim().isNotEmpty &&
+        _ifctResults.first.isCountBased) {
+      return true;
+    }
+    return IfctFoodItem.inferCountBased(_searchController.text);
   }
 
   Future<void> _loadPresets() async {
@@ -55,9 +76,41 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
     if (!mounted) return;
     setState(() {
       _ifctResults = matches;
-      _usdaResult = null;
+      _onlineResult = null;
       _statusNote = null;
     });
+  }
+
+  Future<void> _searchGoogleNutrition() async {
+    final query = _searchController.text.trim();
+    if (query.isEmpty) return;
+
+    setState(() {
+      _isSearchingOnline = true;
+      _statusNote = null;
+    });
+
+    try {
+      final match = await _geminiService.lookupGoogleFoodNutrition(
+        query,
+        weightGrams: _enteredGrams,
+        count: _isCountQuery ? _enteredCount : null,
+      );
+      if (!mounted) return;
+      setState(() {
+        _isSearchingOnline = false;
+        _onlineResult = match;
+        if (match == null) {
+          _statusNote = 'No Google nutrition result found for "$query".';
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isSearchingOnline = false;
+        _statusNote = 'Google search error: $e';
+      });
+    }
   }
 
   Future<void> _searchUsdaOnline() async {
@@ -65,7 +118,7 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
     if (query.isEmpty) return;
 
     setState(() {
-      _isSearchingUsda = true;
+      _isSearchingOnline = true;
       _statusNote = null;
     });
 
@@ -73,16 +126,17 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
       final match = await _nutritionService.lookupUsdaFood(query, _enteredGrams);
       if (!mounted) return;
       setState(() {
-        _isSearchingUsda = false;
-        _usdaResult = match;
+        _isSearchingOnline = false;
+        _onlineResult = match;
         if (match == null) {
-          _statusNote = 'No matching food found in USDA for "$query".';
+          _statusNote =
+              'No USDA match for "$query". Try "Search Google" next to it.';
         }
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _isSearchingUsda = false;
+        _isSearchingOnline = false;
         _statusNote = 'USDA search error: $e';
       });
     }
@@ -103,37 +157,32 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
   }
 
   void _logEntry(MealEntry entry) {
-    final freshEntry = MealEntry(
-      id: DateTime.now().microsecondsSinceEpoch.toString(),
-      name: entry.name,
-      dataSource: entry.dataSource,
-      weightGrams: entry.weightGrams,
-      calories: entry.calories,
-      protein: entry.protein,
-      carbs: entry.carbs,
-      fat: entry.fat,
-      timestamp: DateTime.now(),
+    Navigator.of(context).pop(
+      entry.copyWith(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        timestamp: DateTime.now(),
+      ),
     );
-    Navigator.of(context).pop(freshEntry);
   }
 
   @override
   Widget build(BuildContext context) {
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+    final showCountField = _isCountQuery;
 
     return DefaultTabController(
       length: 2,
       child: Padding(
         padding: EdgeInsets.fromLTRB(16, 12, 16, bottomInset + 12),
         child: SizedBox(
-          height: MediaQuery.of(context).size.height * 0.78,
+          height: MediaQuery.of(context).size.height * 0.82,
           child: Column(
             children: [
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text(
-                    'Quick Search & Favorites',
+                    'Search Indian & Global Foods',
                     style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
                   ),
                   IconButton(
@@ -158,7 +207,7 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
               Expanded(
                 child: TabBarView(
                   children: [
-                    // TAB 1: Manual Search (Offline IFCT + Online USDA)
+                    // TAB 1: Offline Indian Cuisine + Google Search + USDA
                     Column(
                       children: [
                         Row(
@@ -169,7 +218,8 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
                                 controller: _searchController,
                                 onChanged: _runOfflineSearch,
                                 decoration: InputDecoration(
-                                  hintText: 'e.g., Paneer, Roti, Chole, Egg...',
+                                  hintText:
+                                      'Roti, Chapati, Dal, Paneer, Samosa...',
                                   prefixIcon: const Icon(Icons.search),
                                   border: const OutlineInputBorder(),
                                   isDense: true,
@@ -189,37 +239,84 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
                             Expanded(
                               flex: 1,
                               child: TextField(
-                                controller: _gramsController,
-                                keyboardType: TextInputType.number,
+                                controller: showCountField
+                                    ? _countController
+                                    : _gramsController,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                  decimal: true,
+                                ),
                                 onChanged: (_) => setState(() {}),
-                                decoration: const InputDecoration(
-                                  labelText: 'Grams',
-                                  border: OutlineInputBorder(),
+                                decoration: InputDecoration(
+                                  labelText:
+                                      showCountField ? 'Count' : 'Grams',
+                                  border: const OutlineInputBorder(),
                                   isDense: true,
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 8),
-                        if (_searchController.text.trim().isNotEmpty)
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: OutlinedButton.icon(
-                              onPressed:
-                                  _isSearchingUsda ? null : _searchUsdaOnline,
-                              icon: _isSearchingUsda
-                                  ? const SizedBox(
-                                      width: 14,
-                                      height: 14,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                      ),
-                                    )
-                                  : const Icon(Icons.public, size: 16),
-                              label: const Text('Search Global USDA Online'),
-                            ),
+                        if (showCountField) ...[
+                          const SizedBox(height: 6),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              const Text(
+                                'Quick Roti/Piece Count:',
+                                style: TextStyle(fontSize: 12),
+                              ),
+                              const SizedBox(width: 6),
+                              for (final c in [1, 2, 3, 4])
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 4),
+                                  child: ChoiceChip(
+                                    label: Text('$c'),
+                                    selected: _enteredCount == c.toDouble(),
+                                    onSelected: (_) {
+                                      setState(() {
+                                        _countController.text = '$c';
+                                      });
+                                    },
+                                  ),
+                                ),
+                            ],
                           ),
+                        ],
+                        if (_searchController.text.trim().isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: FilledButton.tonalIcon(
+                                  onPressed: _isSearchingOnline
+                                      ? null
+                                      : _searchGoogleNutrition,
+                                  icon: _isSearchingOnline
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : const Icon(Icons.travel_explore, size: 16),
+                                  label: const Text('Search Google'),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  onPressed: _isSearchingOnline
+                                      ? null
+                                      : _searchUsdaOnline,
+                                  icon: const Icon(Icons.public, size: 16),
+                                  label: const Text('Search USDA'),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
                         if (_statusNote != null)
                           Padding(
                             padding: const EdgeInsets.symmetric(vertical: 6),
@@ -231,26 +328,29 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
                               ),
                             ),
                           ),
-                        if (_usdaResult != null)
+                        if (_onlineResult != null)
                           Card(
                             color: Theme.of(context)
                                 .colorScheme
                                 .secondaryContainer
                                 .withValues(alpha: 0.45),
                             child: ListTile(
+                              leading: VegNonVegIndicator(
+                                isVeg: _onlineResult!.isVeg,
+                              ),
                               title: Text(
-                                '${_usdaResult!.name} (${_usdaResult!.weightGrams.toStringAsFixed(0)}g)',
+                                '${_onlineResult!.name} (${_onlineResult!.quantityDisplay})',
                                 style: const TextStyle(
                                   fontWeight: FontWeight.w600,
                                   fontSize: 14,
                                 ),
                               ),
                               subtitle: Text(
-                                '${_usdaResult!.calories.toStringAsFixed(0)} kcal • '
-                                'P: ${_usdaResult!.protein.toStringAsFixed(1)}g • '
-                                'C: ${_usdaResult!.carbs.toStringAsFixed(1)}g • '
-                                'F: ${_usdaResult!.fat.toStringAsFixed(1)}g\n'
-                                '${_usdaResult!.dataSource}',
+                                '${_onlineResult!.calories.toStringAsFixed(0)} kcal • '
+                                'P: ${_onlineResult!.protein.toStringAsFixed(1)}g • '
+                                'C: ${_onlineResult!.carbs.toStringAsFixed(1)}g • '
+                                'F: ${_onlineResult!.fat.toStringAsFixed(1)}g\n'
+                                '${_onlineResult!.dataSource}',
                                 style: const TextStyle(fontSize: 12),
                               ),
                               trailing: Row(
@@ -260,10 +360,10 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
                                     icon: const Icon(Icons.star_border),
                                     tooltip: 'Save to Favorites',
                                     onPressed: () =>
-                                        _saveToFavorites(_usdaResult!),
+                                        _saveToFavorites(_onlineResult!),
                                   ),
                                   FilledButton(
-                                    onPressed: () => _logEntry(_usdaResult!),
+                                    onPressed: () => _logEntry(_onlineResult!),
                                     child: const Text('Add'),
                                   ),
                                 ],
@@ -275,7 +375,7 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
                           child: _ifctResults.isEmpty
                               ? const Center(
                                   child: Text(
-                                    'No offline IFCT match.\nTap "Search Global USDA Online" above.',
+                                    'No offline Indian food match.\nTap "Search Google" above to look up any food.',
                                     textAlign: TextAlign.center,
                                   ),
                                 )
@@ -283,14 +383,20 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
                                   itemCount: _ifctResults.length,
                                   itemBuilder: (context, index) {
                                     final item = _ifctResults[index];
-                                    final scaled =
-                                        item.toMealEntry(_enteredGrams);
+                                    final scaled = item.isCountBased
+                                        ? item.toMealEntry(count: _enteredCount)
+                                        : item.toMealEntry(
+                                            weightGrams: _enteredGrams,
+                                          );
 
                                     return Card(
                                       margin: const EdgeInsets.only(bottom: 8),
                                       child: ListTile(
+                                        leading: VegNonVegIndicator(
+                                          isVeg: item.isVeg,
+                                        ),
                                         title: Text(
-                                          '${item.name} (${_enteredGrams.toStringAsFixed(0)}g)',
+                                          '${item.name} (${scaled.quantityDisplay})',
                                           style: const TextStyle(
                                             fontWeight: FontWeight.w600,
                                             fontSize: 13.5,
@@ -334,7 +440,7 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
                             child: Padding(
                               padding: EdgeInsets.all(24),
                               child: Text(
-                                'No saved favorites yet.\nTap the star icon on any logged meal or search result to save staples (e.g., Whey Scoop, Creatine, Oats) for 1-tap logging.',
+                                'No saved favorites yet.\nTap the star icon on any logged meal or search result to save staples for 1-tap logging.',
                                 textAlign: TextAlign.center,
                               ),
                             ),
@@ -346,8 +452,11 @@ class _FoodSearchPresetsSheetState extends State<FoodSearchPresetsSheet> {
                               return Card(
                                 margin: const EdgeInsets.only(bottom: 8),
                                 child: ListTile(
+                                  leading: VegNonVegIndicator(
+                                    isVeg: preset.isVeg,
+                                  ),
                                   title: Text(
-                                    '${preset.name} (${preset.weightGrams.toStringAsFixed(0)}g)',
+                                    '${preset.name} (${preset.quantityDisplay})',
                                     style: const TextStyle(
                                       fontWeight: FontWeight.w600,
                                       fontSize: 13.5,
