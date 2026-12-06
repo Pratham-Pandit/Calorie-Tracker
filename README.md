@@ -1,129 +1,116 @@
-# Calorie & Macro Tracker (AI Vision + Indian Nutrition Grounding)
+# Calorie & Macro Tracker
 
-A cross-platform Flutter calorie and macro tracking application engineered for **real-world Indian and global diets**, combining **Gemini 3.8 Flash Vision**, **barcode scanning with strict edibility gating**, **Nutrition Facts label OCR**, and an **offline ICMR-NIN IFCT 2017** Indian food database.
+An offline-first Flutter mobile and web application for tracking daily calories and macronutrients (protein, carbohydrates, and fat). Built for Indian and global diets, the application combines on-device ICMR-NIN IFCT 2017 nutrition datasets with Gemini Vision meal recognition, Google Search nutrition grounding, Nutrition Facts label OCR, 5-stage barcode edibility verification, and milestone-based macro coaching.
+
+---
 
 ## Key Features
 
-### 1. Multi-Modal Food & Package Scanning
+### 1. Three-Tier AI Meal Scan & Post-Scan Verification
+* **Plate Classifier (Veg / Non-Veg / Mix):** Pre-classifies meals before scanning to improve accuracy on Indian gravies, curries, and mixed plates.
+* **Portion & Count Estimation:** Uses visual utensil and plate heuristics (standard dinner plates, katoris, and individual piece counts) to estimate gram weights and piece quantities.
+* **Interactive Scan Verification (`ScanResultSheet`):** Allows reviewing every detected item before logging—users can delete misidentified items individually, toggle Veg/Non-Veg status, adjust gram weights with `-25g` / `+25g` quick steppers, or adjust piece counts with `-` / `+` steppers.
+* **Nutrition Facts Label OCR:** Extracts exact per-serving calories, protein, carbs, and fat directly from packaged food and supplement nutrition tables.
 
-* **AI Plate Vision with Dietary Context (`Veg` / `Non-Veg` / `Mix`):** Select your plate type before capturing a meal photo so Gemini Vision accurately distinguishes visually similar Indian dishes (e.g., *Paneer Tikka* vs. *Chicken Tikka*, *Soya Chaap* vs. meat curries) and splits composite thalis into individual components.
-* **Three-Tier Nutrition Grounding:**
-  1. **Offline ICMR-NIN IFCT 2017 (`assets/data/ifct2017.json`):** Instantly grounds native Indian staples, dals, breads, dairy, meats, and fruits with zero network latency.
-  2. **USDA FoodData Central API:** Secondary grounding for global foods and international items.
-  3. **Gemini Vision Portion Estimation:** Per-100g fallback estimation when an item is unindexed in both datasets.
-* **Barcode Scanner with Multi-Database Edibility Gating:**
-  * Scans EAN-13 / UPC barcodes via live camera, gallery image upload, or manual digit entry.
-  * Fetches verified nutrition data from **Open Food Facts**.
-  * Cross-checks unknown barcodes against **Open Products Facts**, **Open Beauty Facts**, and **UPCitemdb** plus AI edibility classification (`EdibilityVerdict`) to **block non-edible items** (such as AAA batteries, electronics, or toiletries) from entering the macro log.
-  * Unlocks manual macro entry or label scanning for verified unindexed supplements (e.g., creatine, whey).
-* **Direct Nutrition Facts Label OCR:** Reads printed *Nutritional Information* tables directly from regional Indian packaged foods and extracts exact `kcal` (filtering out `kJ`), protein, carbs, and fat without generic database overrides.
-* **Android Camera State Recovery:** Automatically recovers captured photos via `retrieveLostData()` if Android destroys the background activity during camera capture.
+### 2. Five-Stage Barcode Scanner with Edibility Gating
+* **Multi-Modal Input:** Supports live rear-camera barcode scanning (`mobile_scanner`), gallery barcode photo decoding, manual barcode digit lookup, and low-light torch toggle.
+* **Five-Stage Verification Pipeline:**
+  1. Queries **Open Food Facts** (India and Global endpoints) with automatic kJ-to-kcal conversion and serving-size extraction.
+  2. Checks non-food registries (**Open Beauty Facts** and **Open Products Facts**) alongside local non-food keyword filters to block cosmetics, batteries, electronics, and household items.
+  3. Queries **UPCitemdb** for retail product titles and categories.
+  4. Runs name-matched lookups against Open Food Facts when a barcode returns a title without macros.
+  5. Uses **Gemini with Google Search grounding** to resolve regional and Indian (`890...`) barcodes.
+* **Verified Supplement Support:** Allows manual macro entry or label OCR for verified ingestible supplements (such as whey protein or creatine) not yet indexed in public databases.
 
-### 2. Personalized Targets & Daily Tracking
+### 3. Indian Cuisine Count Tracking & Hybrid Search
+* **Offline Indian Food Catalog:** Bundles ICMR-NIN IFCT 2017 data (`assets/data/ifct2017.json`) and common home-cooked Indian dishes for instant offline search.
+* **Count-Based Tracking for Indian Staples:** Treats roti, chapati, phulka, paratha, naan, poori, idli, dosa, vada, samosa, and boiled eggs by piece count (with `1, 2, 3, 4` quick selectors) rather than raw grams.
+* **Online Google & USDA Search:** Supports live Google Search nutrition lookup and USDA FoodData Central fallback for unindexed regional or international foods.
+* **1-Tap Favorites:** Saves frequently logged meals and supplements locally for single-tap logging.
+* **Veg & Non-Veg Indicators:** Displays standard green (Vegetarian) and red (Non-Vegetarian) square-dot indicators across logged entries, search results, scan verification cards, and coach suggestions.
 
-* **Maintenance Calorie (TDEE) & Macro Calculator:** Computes Basal Metabolic Rate (Mifflin-St Jeor), Total Daily Energy Expenditure (TDEE), and goal-adjusted macro targets (*Fat Loss*, *Mild Cut*, *Maintenance*, *Lean Bulk*) with optional custom target overrides.
-* **Manual Food Search & 1-Tap Favorites:** Search the offline IFCT 2017 dataset as you type (or query USDA online) and save recurring daily staples (e.g., whey scoop, oats, boiled egg whites) for one-tap logging.
-* **7-Day Calorie & Protein Trend Chart:** Visualizes daily calorie intake against your target alongside daily protein totals on the **Week** view.
-* **Period Filtering & Local Persistence:** Filter logged entries by **Day**, **Week**, **Month**, or **Year** with local storage via `shared_preferences`.
+### 4. Macro Milestone Notifications, Post-Meal Feedback & Smart Coach
+* **Milestone & Limit Notifications:** Fires Android system notifications at **50%**, **75%**, and **>100% Limit Exceeded** thresholds for Calories, Protein, Carbs, and Fat.
+* **On-Screen Post-Meal Feedback:** Displays an immediate summary banner after every logged meal—complimenting disciplined macro balance or alerting when any daily target is exceeded.
+* **Rotating Smart Meal Coach:** Recommends time-of-day Indian foods tailored to remaining calorie and macro completion percentages, rotating motivational messages each time the app is opened or resumed.
+
+### 5. Maintenance Calorie (TDEE) Calculator & Analytics
+* **Mifflin-St Jeor Calculator:** Computes Basal Metabolic Rate (BMR) and Total Daily Energy Expenditure (TDEE) with presets for Fat Loss, Mild Cut, Maintenance, and Lean Bulk, plus custom macro overrides.
+* **Time-Period Filtering & Trend Chart:** Filters logs across **Day**, **Week**, **Month**, and **Year** views and renders a 7-day calorie and protein trend chart persisted locally on-device.
+
+---
+
+## Offline vs. Online Architecture
+
+| Feature / Activity | Connectivity | Data Source / Mechanism |
+| :--- | :--- | :--- |
+| Dashboard, Time Filters & 7-Day Chart | Offline | Local device storage (`SharedPreferences` via `StorageService`) |
+| Logging, Editing & Deleting Entries | Offline | Local JSON persistence (`MealEntry` models) |
+| Indian Food & Roti Count Search | Offline | Bundled `assets/data/ifct2017.json` and built-in Indian catalog |
+| 1-Tap Saved Favorites | Offline | Local preset storage (`UserProfileService`) |
+| TDEE & Macro Target Calculator | Offline | On-device Mifflin-St Jeor calculation |
+| Macro Milestone Notifications | Offline | On-device threshold evaluation (`flutter_local_notifications`) |
+| AI Food Photo & Label OCR Scan | Online | Gemini API (`gemini-3.5-flash` / `gemini-2.5-flash`) + IFCT/USDA grounding |
+| Google Food Nutrition Search | Online | Gemini API with Google Search grounding |
+| 5-Stage Barcode Lookup | Online | Open Food Facts, Open Beauty/Products Facts, UPCitemdb, Google Search |
+
+---
 
 ## Tech Stack
 
-| Layer | Technology |
-| :--- | :--- |
-| **Framework** | Flutter (Dart) — Android, iOS, Web, Desktop |
-| **AI Vision & OCR** | Google Gemini API (`gemini-3.8-flash` with live fallback discovery) |
-| **Nutrition Grounding** | Offline ICMR-NIN IFCT 2017 JSON, Open Food Facts API, USDA FoodData Central API |
-| **Edibility Verification** | Open Products Facts, Open Beauty Facts, UPCitemdb + Gemini Classifier |
-| **Scanning & Media** | `mobile_scanner`, `image_picker` (with Android `retrieveLostData`) |
-| **Local Storage & Config** | `shared_preferences`, `flutter_dotenv` |
+* **Framework:** Flutter (Material 3) & Dart
+* **AI & Grounding:** Google Gemini REST API (`generateContent` with Vision and `google_search` tool)
+* **Nutrition Databases:** ICMR-NIN IFCT 2017 (Offline JSON), Open Food Facts API, UPCitemdb API, USDA FoodData Central API
+* **Packages:**
+  * `mobile_scanner` (`^7.0.0`) — Camera and gallery barcode scanning
+  * `image_picker` — Camera capture and gallery image selection with Android lost-data recovery
+  * `flutter_local_notifications` — Android milestone and limit-exceeded alerts (with Java 8+ core library desugaring)
+  * `shared_preferences` — Local storage for meal logs, TDEE targets, notification ledgers, and favorites
+  * `http` — REST client for Gemini, Open Food Facts, UPCitemdb, and USDA endpoints
+  * `flutter_dotenv` — Environment variable management for API keys
+
+---
 
 ## Project Structure
 
 ```text
 Calorie-Tracker/
-├── android/                                     # Android native config, Gradle & release signing setup
+├── .vscode/
+├── android/
+│   └── app/
+│       └── build.gradle.kts          # Application ID, release signing, and core library desugaring
 ├── assets/
 │   └── data/
-│       └── ifct2017.json                        # Bundled Indian food composition dataset
-├── ios/                                         # iOS platform runner
+│       └── ifct2017.json             # Offline ICMR-NIN IFCT 2017 Indian food dataset
+├── ios/
 ├── lib/
-│   ├── main.dart                                # App entry, dashboard UI, camera recovery & scan orchestration
+│   ├── main.dart                     # Dashboard, time filters, lifecycle hooks, and logging pipeline
 │   ├── models/
-│   │   └── meal_entry.dart                      # MealEntry & MacroSummary data models
+│   │   └── meal_entry.dart           # MealEntry & MacroSummary models with count/gram scaling
 │   ├── screens/
-│   │   └── barcode_scanner_screen.dart          # Live camera, gallery & manual barcode scanner
+│   │   └── barcode_scanner_screen.dart
 │   ├── services/
-│   │   ├── gemini_vision_service.dart           # Gemini Vision meal analysis, label OCR & edibility classifier
-│   │   ├── ifct_nutrition_service.dart          # Offline ICMR-NIN IFCT 2017 search & scoring engine
-│   │   ├── nutrition_api_service.dart           # Open Food Facts, USDA & multi-catalog barcode lookup
-│   │   ├── storage_service.dart                 # Local meal persistence & Day/Week/Month/Year filters
-│   │   └── user_profile_service.dart            # Mifflin-St Jeor BMR/TDEE calculator & 1-tap meal presets
+│   │   ├── gemini_vision_service.dart
+│   │   ├── ifct_nutrition_service.dart
+│   │   ├── meal_coach_service.dart
+│   │   ├── notification_service.dart
+│   │   ├── nutrition_api_service.dart
+│   │   ├── storage_service.dart
+│   │   └── user_profile_service.dart
 │   └── widgets/
-│       ├── food_search_presets_sheet.dart       # Interactive IFCT/USDA search & Favorites bottom sheet
-│       ├── maintenance_calculator_sheet.dart    # TDEE & macro target calculator UI
-│       ├── scan_result_sheet.dart               # Portion weight editor & macro breakdown confirmation
-│       └── weekly_trend_chart.dart              # 7-day calorie & protein bar chart
-├── linux/                                       # Linux platform runner
-├── macos/                                       # macOS platform runner
-├── test/                                        # Widget & unit tests
-├── web/                                         # Web platform runner
-├── windows/                                     # Windows platform runner
-├── analysis_options.yaml                        # Dart linter rules
-├── pubspec.yaml                                 # Project dependencies & asset declarations
-└── README.md                                    # Project documentation
-```
-
-## Getting Started
-
-### Prerequisites
-
-* [Flutter SDK](https://docs.flutter.dev/get-started/install) (3.x+)
-* Android Studio / Android SDK (for Android builds)
-* A **Google Gemini API Key** from [Google AI Studio](https://aistudio.google.com/)
-* A **USDA FoodData Central API Key** from [fdc.nal.usda.gov](https://fdc.nal.usda.gov/api-key-signup.html)
-
-### 1. Clone the Repository
-
-```bash
-git clone https://github.com/Pratham-Pandit/Calorie-Tracker.git
-cd Calorie-Tracker
-```
-
-### 2. Configure Environment Variables
-
-Create a `.env` file in the root directory of the project:
-
-```env
-GEMINI_API_KEY=your_gemini_api_key_here
-USDA_API_KEY=your_usda_api_key_here
-```
-
-*(Note: `.env`, `android/key.properties`, and `*.jks` are excluded in `.gitignore` to protect your credentials.)*
-
-### 3. Install Dependencies & Run
-
-```bash
-flutter pub get
-flutter run --release
-```
-
-## Building for Android Release
-
-To generate a signed Android App Bundle (`.aab`) for Google Play Console or a standalone `.apk`:
-
-```bash
-flutter build appbundle --release
-flutter build apk --release
-```
-
-* **Play Store Bundle:** `build/app/outputs/bundle/release/app-release.aab`
-* **Direct-Install APK:** `build/app/outputs/flutter-apk/app-release.apk`
-
-## Privacy & Safety Guardrails
-
-* **Non-Food Protection:** Non-edible items (batteries, electronics, cosmetics, household goods) are flagged and blocked from macro logging.
-* **Local-First User Data:** All meal logs, TDEE calculations, and saved meal presets are stored locally on the user's device.
-
-## License
-
-This project is built for personal fitness tracking and portfolio demonstration.
+│       ├── food_search_presets_sheet.dart
+│       ├── maintenance_calculator_sheet.dart
+│       ├── scan_result_sheet.dart
+│       ├── veg_nonveg_indicator.dart
+│       └── weekly_trend_chart.dart
+├── linux/
+├── macos/
+├── test/
+├── web/
+├── windows/
+├── .gitignore
+├── .metadata
+├── README.md
+├── analysis_options.yaml
+├── pubspec.lock
+└── pubspec.yaml
